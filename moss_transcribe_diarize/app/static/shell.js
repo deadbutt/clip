@@ -28,12 +28,13 @@
     const mode = importPage.dataset.shellMode;
     const page = view === importPage ? mode : view.id;
     get('shellPageTitle').textContent = pageNames[page] || {
-      subscriptionsView: '关注更新', aiSettingsView: 'AI 服务',
+      subscriptionsView: '关注更新', aiSettingsView: '切片 AI 服务', worksView: '成片库',
       liveView: '直播工作台',
       processingView: '任务进度', downloadedView: '下载完成', workbench: '字幕编辑',
     }[page] || '工作空间';
     document.querySelectorAll('.shell-nav').forEach((button) => {
       const active = button.dataset.shellPage === page
+        || (button.id === 'openWorks' && page === 'worksView')
         || (button.id === 'openSubscriptions' && page === 'subscriptionsView')
         || (button.id === 'openLive' && page === 'liveView')
         || (button.id === 'openAiSettings' && page === 'aiSettingsView');

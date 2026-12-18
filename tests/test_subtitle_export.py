@@ -10,7 +10,13 @@ from moss_transcribe_diarize.subtitle import (
     export_json,
     export_srt,
 )
-from moss_transcribe_diarize.subtitle.export import SPEAKER_COLORS, format_ass_time, format_srt_time
+from moss_transcribe_diarize.subtitle.export import (
+    SPEAKER_COLORS,
+    display_line_budget_weight,
+    format_ass_time,
+    format_srt_time,
+)
+from moss_transcribe_diarize.subtitle.postprocess import _text_weight
 
 
 class SubtitleExportTest(unittest.TestCase):
@@ -31,6 +37,36 @@ class SubtitleExportTest(unittest.TestCase):
         )
 
         self.assertIn("Alice: hello", text)
+
+    def test_export_ass_wraps_lines_to_portrait_budget(self):
+        # WrapStyle 2 下渲染器不换行；竖屏窄画面导出时按宽度+字号预算重折，
+        # 保证每行不超画面（480 宽 48 号字 ≈ 7.3 权重 ≈ 15 个 ASCII 字符）。
+        text = export_ass(
+            [SubtitleSegment("seg_0001", 0.5, 5.0, "S00", "I put Celestial Magpie Angel searching for all the lost hopes")],
+            style=SubtitleStyle(font_size=48),
+            video_width=480,
+            video_height=854,
+        )
+
+        budget = display_line_budget_weight(480, 48)
+        dialogue = next(line for line in text.splitlines() if line.startswith("Dialogue"))
+        display = dialogue.split(",", 9)[-1]
+        self.assertIn(r"\N", display)
+        for part in display.split(r"\N"):
+            self.assertLessEqual(_text_weight(part), budget)
+
+    def test_export_ass_keeps_landscape_lines_unwrapped(self):
+        # 横屏预算足够容纳后处理产出的常规行时，不额外折行（行为保持不变）。
+        source = "short subtitle line that fits"
+        text = export_ass(
+            [SubtitleSegment("seg_0001", 0.5, 5.0, "S00", source)],
+            style=SubtitleStyle(font_size=48),
+            video_width=1920,
+            video_height=1080,
+        )
+
+        dialogue = next(line for line in text.splitlines() if line.startswith("Dialogue"))
+        self.assertEqual(dialogue.split(",", 9)[-1], source)
 
     def test_export_ass_defaults_to_single_style(self):
         text = export_ass(

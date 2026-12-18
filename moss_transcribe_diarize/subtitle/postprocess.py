@@ -170,6 +170,79 @@ def _text_weight(text: str) -> float:
     return sum(_char_weight(ch) for ch in text)
 
 
+def wrap_lines_to_weight(text: str, max_weight: float) -> str:
+    """把多行文本的每一行按权重预算重新折行，返回折行后的多行文本。
+
+    ASS 导出用 WrapStyle 2（渲染器不自动换行），所以喂给它的每一行
+    必须保证不超出画面宽度；转录后处理的行宽预算是按横屏调的常数，
+    竖屏/小宽度视频在导出时用实际宽度+字号算出的预算重折一次。
+
+    贪心填充：英文按词断行（词间空格保留），CJK 逐字断行，只有单个
+    词/连续块本身超预算才硬切——保底折行优先"不超宽"，不追求行间均衡。
+    """
+    wrapped: list[str] = []
+    for line in str(text or "").split("\n"):
+        line = line.strip()
+        if not line:
+            continue
+        if _text_weight(line) <= max_weight:
+            wrapped.append(line)
+        else:
+            wrapped.extend(_greedy_wrap_line(line, max_weight))
+    return "\n".join(wrapped)
+
+
+def _greedy_wrap_line(line: str, max_weight: float) -> list[str]:
+    lines: list[str] = []
+    current = ""
+    current_w = 0.0
+    for match in re.finditer(r"(\s*)(\S+)", line):
+        gap = match.group(1)
+        # 超长词/CJK 连续块先拆成不超过预算的片段,贪心主循环只管摆位置
+        for piece in _split_token_pieces(match.group(2), max_weight):
+            weight = _text_weight(piece)
+            joiner = " " if current and gap else ""
+            add = weight + (0.5 if joiner else 0.0)
+            if current and current_w + add > max_weight:
+                lines.append(current)
+                current, current_w, gap = piece, weight, ""
+            else:
+                current += joiner + piece
+                current_w += add
+            gap = ""
+    if current:
+        lines.append(current)
+    return lines
+
+
+# 行头禁则：闭合标点不能出现在行首（中文排版规范），折行时把标点留在上一行。
+_NO_LINE_START_PUNCT = "，。：；！？、…）】》」』\"'”"
+
+
+def _split_token_pieces(token: str, max_weight: float) -> list[str]:
+    if _text_weight(token) <= max_weight:
+        return [token]
+    pieces: list[str] = []
+    buffer = ""
+    weight = 0.0
+    for ch in token:
+        char_w = _char_weight(ch)
+        if buffer and weight + char_w > max_weight:
+            if ch in _NO_LINE_START_PUNCT:
+                # 标点随上一行（该行可能超预算一个字符，预算本身留了 10% 余量）
+                pieces.append(buffer + ch)
+                buffer, weight = "", 0.0
+                continue
+            pieces.append(buffer)
+            buffer, weight = ch, char_w
+        else:
+            buffer += ch
+            weight += char_w
+    if buffer:
+        pieces.append(buffer)
+    return pieces
+
+
 def regroup_sentences_from_words(
     words: Iterable[tuple[float, float, str]],
     *,

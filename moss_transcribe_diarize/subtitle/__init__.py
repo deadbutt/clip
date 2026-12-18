@@ -16,6 +16,7 @@ from .postprocess import (
     regroup_sentences_from_words,
     subtitle_segments_from_transcript,
     subtitle_segments_from_transcript_segments,
+    wrap_lines_to_weight,
 )
 
 __all__ = [
@@ -36,5 +37,6 @@ __all__ = [
     "regroup_sentences_from_words",
     "subtitle_segments_from_transcript",
     "subtitle_segments_from_transcript_segments",
+    "wrap_lines_to_weight",
     "write_text",
 ]

@@ -14,6 +14,89 @@ from moss_transcribe_diarize.app.whisper_runner import TranscriptionResult
 FASTAPI_AVAILABLE = importlib.util.find_spec("fastapi") is not None
 
 
+def test_migrated_work_still_plays_after_rough_task_deletion(tmp_path):
+    import json
+
+    from fastapi.testclient import TestClient
+
+    from moss_transcribe_diarize.app.agent_subtitles import migrate_work
+    from moss_transcribe_diarize.app.server import create_app
+
+    app = create_app(model_path="fixture", runs_dir=tmp_path / "runs")
+    with TestClient(app) as client:
+        manager = app.state.manager
+        manager.pause_queue()
+        job, _ = manager.create_job_for_upload("Original title.mp4")
+        job.status = "waiting_review"
+        run = Path(job.job_dir)
+        legacy = run / "agent"
+        legacy.mkdir()
+        rows = [{"id": "cue", "start": 0., "end": 1., "who": "Camila", "en": "Hi", "zh": "嗨", "source": [1], "lane": "bottom"}]
+        manifest = {"rows": rows, "burned": True, "clip": [10., 13.], "srt": "bilingual.srt"}
+        for name, payload in [("reviewed.json", rows), ("preview.json", manifest)]:
+            (legacy / name).write_text(json.dumps(payload), encoding="utf-8")
+        (legacy / "reviewed.ass").write_text("ASS", encoding="utf-8")
+        (legacy / "bilingual.srt").write_text("【Camila】嗨", encoding="utf-8")
+        media = legacy / "output.mp4"
+        media.write_bytes(b"0123456789")
+        inode = media.stat().st_ino
+        work = tmp_path / "works" / job.id
+        work.mkdir(parents=True)
+        (work / "cover.jpg").write_bytes(b"custom thumbnail")
+        (work / "publish.json").write_text('{"bvid":"already submitted"}')
+        assert client.get("/api/works").json() == {"works": []}
+        assert migrate_work(run, title="校订版") == work
+        assert (work / "output.mp4").stat().st_ino == inode
+        assert not legacy.exists()
+        assert migrate_work(run) == work
+        assert client.get(f"/api/jobs/{job.id}").json()["work_available"] is True
+        assert client.delete(f"/api/jobs/{job.id}").status_code == 200 and not run.exists()
+        item, = client.get("/api/works").json()["works"]
+        assert item["id"] == job.id and item["title"] == "校订版" and item["clip"] == [10., 13.] and item["poster"]
+        base = f"/api/works/{job.id}"
+        assert client.get(base + "/preview.json").json()["rows"] == rows
+        assert client.get(base + "/reviewed.json").json() == rows
+        assert client.get(base + "/srt").text == "【Camila】嗨"
+        assert client.get(base + "/cover").content == b"custom thumbnail"
+        assert client.get(base + "/publish.json").status_code == 404
+        assert (work / "publish.json").read_text() == '{"bvid":"already submitted"}'
+        response = client.get(base + "/output.mp4", headers={"Range": "bytes=2-4"})
+        assert response.status_code == 206 and response.content == b"234"
+
+
+def test_uploaded_video_survives_refinalizing_and_deleting_a_duplicate(tmp_path):
+    from moss_transcribe_diarize.app.jobs import JobManager
+
+    manager = JobManager(tmp_path / "runs", FakeRunner(), prompt="", max_length=256, max_new_tokens=8)
+    try:
+        manager.pause_queue()
+        job, staging = manager.create_job_for_upload("recording.mp4")
+        staging.write_bytes(b"example media")
+        manager.finalize_uploaded_job(job)
+        media = Path(job.input_path)
+        assert media == Path(job.job_dir) / "input.mp4"
+        assert not staging.exists()
+        manager.finalize_uploaded_job(job)
+        assert media.read_bytes() == b"example media"
+        duplicate = manager.create_job_from_file(media)
+        other = Path(duplicate.input_path)
+        assert media != other
+        # Check sharing on filesystems which support hard links.
+        probe = tmp_path / "probe"
+        try:
+            probe.hardlink_to(media)
+        except OSError:
+            pass
+        else:
+            assert media.samefile(other)
+            probe.unlink()
+        manager.delete_job(job.id)
+        assert other.read_bytes() == b"example media"
+        assert manager.list_media() == []
+    finally:
+        manager.shutdown()
+
+
 class FakeRunner:
     model_path = "fake-model"
 

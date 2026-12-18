@@ -12,7 +12,11 @@ output/
 examples/*
 !examples/*.md
 runs/
+works/
 videos/
+/已投稿归档/
+/cache/
+/_MEI*/
 tools/*
 !tools/benchmark_resources.py
 !tools/bililive-go/

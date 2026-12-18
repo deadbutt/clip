@@ -103,16 +103,55 @@ def probe_media(path: str | Path) -> dict[str, Any]:
 
 
 def probe_video_size(path: str | Path, *, default: tuple[int, int] = (1920, 1080)) -> tuple[int, int]:
+    """探测视频显示尺寸（宽×高）。
+
+    ffmpeg 解码时默认按旋转元数据自动转正,烧字幕看到的帧是旋转后的;
+    竖拍手机视频常见"横屏编码 + rotate 90° 元数据",这里必须读出旋转角
+    对调宽高,否则 PlayRes 与实际帧不符,字幕会被非等比缩放/错位。
+    """
     try:
         media = probe_media(path)
     except Exception:
         return default
     for stream in media.get("streams", []):
         if stream.get("codec_type") == "video":
-            width = int(stream.get("width") or default[0])
-            height = int(stream.get("height") or default[1])
+            width = int(stream.get("width") or 0)
+            height = int(stream.get("height") or 0)
+            if width <= 0 or height <= 0:
+                return default
+            if abs(_stream_rotation(stream)) in (90, 270):
+                width, height = height, width
             return width, height
     return default
+
+
+def _stream_rotation(stream: dict) -> int:
+    """读取视频流旋转角(displaymatrix 侧数据或旧式 rotate 标签),无则 0。"""
+    for side_data in stream.get("side_data_list") or []:
+        if side_data.get("side_data_type") == "Display Matrix":
+            rotation = side_data.get("rotation")
+            try:
+                return int(float(rotation)) if rotation is not None else 0
+            except (TypeError, ValueError):
+                continue
+    tag = (stream.get("tags") or {}).get("rotate")
+    try:
+        return int(float(tag)) if tag is not None else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def _subtitle_rate_limit(media: dict[str, Any]) -> list[str]:
+    video = next((s for s in media.get("streams", []) if s.get("codec_type") == "video"), {})
+    for value in (video.get("bit_rate"), (media.get("format") or {}).get("bit_rate")):
+        try:
+            source_rate = int(value or 0)
+        except (TypeError, ValueError):
+            continue
+        if source_rate > 0:
+            peak = max(512_000, round(source_rate * 1.35))
+            return ["-maxrate", str(peak), "-bufsize", str(peak * 2)]
+    return []
 
 
 def burn_ass_subtitles(
@@ -134,7 +173,20 @@ def burn_ass_subtitles(
     output_path = Path(output_path).resolve()
     output_path.parent.mkdir(parents=True, exist_ok=True)
     filter_args = _build_filter_args(ass_path, style=style)
-    duration = probe_media_duration(input_media)
+    try:
+        media = probe_media(input_media)
+    except (OSError, ValueError, subprocess.SubprocessError, RuntimeError):
+        media = {}
+    streams = media.get("streams", [])
+    audio_args = ["-c:a", "aac", "-b:a", "192k"]
+    if output_path.suffix.lower() == ".mp4":
+        for index, stream in enumerate(s for s in streams if s.get("codec_type") == "audio"):
+            if stream.get("codec_name") == "aac":
+                audio_args.extend([f"-c:a:{index}", "copy"])
+    try:
+        duration = float(media.get("format", {}).get("duration") or 0)
+    except (TypeError, ValueError):
+        duration = None
     command = [
         tools.ffmpeg or "ffmpeg",
         "-y" if overwrite else "-n",
@@ -144,13 +196,13 @@ def burn_ass_subtitles(
         "-c:v",
         "libx264",
         "-preset",
-        "veryfast",
+        "fast",
         "-crf",
-        "18",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "192k",
+        "23",
+        *_subtitle_rate_limit(media),
+        "-fps_mode:v",
+        "passthrough",
+        *audio_args,
         "-movflags",
         "+faststart",
         "-progress",
@@ -179,6 +231,7 @@ def burn_ass_subtitles_clip(
     progress_callback: ProgressCallback | None = None,
     overwrite: bool = True,
     cancel_check: Callable[[], bool] | None = None,
+    size_conscious: bool = False,
 ) -> Path:
     tools = detect_ffmpeg()
     if not tools.available:
@@ -191,11 +244,19 @@ def burn_ass_subtitles_clip(
     ass_path = Path(ass_path).resolve()
     output_path = Path(output_path).resolve()
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    has_audio = _has_audio_stream(input_media)
-    filter_graph = _build_clip_filter_graph(ass_path, start=start, end=end, style=style, has_audio=has_audio)
+    try:
+        media = probe_media(input_media)
+    except (OSError, ValueError, subprocess.SubprocessError, RuntimeError):
+        media = None
+    has_audio = media is None or any(s.get("codec_type") == "audio" for s in media.get("streams", []))
+    trim_start = 0.0 if size_conscious else start
+    filter_graph = _build_clip_filter_graph(
+        ass_path, start=trim_start, end=trim_start + duration, style=style, has_audio=has_audio,
+    )
     command = [
         tools.ffmpeg or "ffmpeg",
         "-y" if overwrite else "-n",
+        *(["-ss", f"{start:.3f}"] if size_conscious and start else []),
         "-i",
         str(input_media),
         "-filter_complex",
@@ -208,11 +269,13 @@ def burn_ass_subtitles_clip(
         "-preset",
         "veryfast",
         "-crf",
-        "18",
+        "23" if size_conscious else "18",
+        *(_subtitle_rate_limit(media or {}) if size_conscious else []),
         "-c:a",
         "aac",
         "-b:a",
         "192k",
+        *(["-t", f"{duration:.3f}"] if size_conscious else []),
         "-movflags",
         "+faststart",
         "-progress",
@@ -325,14 +388,6 @@ def probe_media_duration(path: str | Path) -> float | None:
         return float(duration) if duration else None
     except Exception:
         return None
-
-
-def _has_audio_stream(path: str | Path) -> bool:
-    try:
-        media = probe_media(path)
-    except Exception:
-        return True
-    return any(stream.get("codec_type") == "audio" for stream in media.get("streams", []))
 
 
 def _parse_ffmpeg_time(value: str) -> float | None:

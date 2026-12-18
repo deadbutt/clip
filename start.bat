@@ -30,12 +30,6 @@ set HF_HUB_ETAG_TIMEOUT=300
 set HF_HUB_DOWNLOAD_TIMEOUT=1800
 set HF_ENDPOINT=https://hf-mirror.com
 set HF_HUB_DISABLE_XET=1
-set TRANSLATOR_ARGS=--translator-provider openai
-if exist "models\opus-mt-en-zh-ct2-int8\model.bin" if exist "models\opus-mt-en-zh\source.spm" (
-  echo Local OPUS-MT translator enabled.
-  rem The bundled CTranslate2 wheel needs CUDA 12 cublas DLLs for GPU mode; use CPU int8 by default for reliable local translation.
-  set TRANSLATOR_ARGS=--translator-provider opus-mt --translator-model models\opus-mt-en-zh-ct2-int8 --translator-tokenizer-dir models\opus-mt-en-zh --translator-device cpu --translator-compute-type int8
-)
 
 start "" /min powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "$url='http://127.0.0.1:7860'; $edge=@($env:ProgramFiles+'\Microsoft\Edge\Application\msedge.exe',$env:ProgramFiles+' (x86)\Microsoft\Edge\Application\msedge.exe',$env:LOCALAPPDATA+'\Microsoft\Edge\Application\msedge.exe') | Where-Object { Test-Path $_ } | Select-Object -First 1; function Open-Workbench { if ($edge) { Start-Process -FilePath $edge -ArgumentList $url } else { Start-Process $url } }; $ready=$url + '/api/runtime'; for ($i=0; $i -lt 90; $i++) { try { $r=Invoke-WebRequest -UseBasicParsing -Uri $ready -TimeoutSec 1; if ($r.StatusCode -eq 200) { Open-Workbench; exit 0 } } catch { Start-Sleep -Milliseconds 700 } }; Open-Workbench"
@@ -49,8 +43,7 @@ start "" /min powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   --dtype %WHISPER_DTYPE% ^
   %WHISPER_LANGUAGE_ARGS% ^
   --beam-size %WHISPER_BEAM_SIZE% ^
-  --max-new-tokens 8192 ^
-  %TRANSLATOR_ARGS%
+  --max-new-tokens 8192
 
 echo.
 echo Server stopped.

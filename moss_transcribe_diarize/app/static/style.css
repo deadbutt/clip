@@ -811,7 +811,8 @@
       left: 50%;
       bottom: 56px;
       width: max-content;
-      max-width: none;
+      /* JS 按预算折行为主；pre-wrap + max-width 兜底，预算偏差时在画面边缘换行而不是被裁掉 */
+      max-width: calc(100% - 12px);
       transform: translateX(-50%);
       display: none;
       justify-content: center;
@@ -822,9 +823,8 @@
       font-size: 48px;
       font-weight: 400;
       line-height: 1.448;
-      white-space: pre;
-      overflow-wrap: normal;
-      word-break: normal;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
       -webkit-text-stroke: 3px #000;
       paint-order: stroke fill;
       text-shadow: 0 2px 3px rgba(0, 0, 0, 0.65);
@@ -2299,31 +2299,6 @@ button.ghost {
   border-radius: 8px;
   background: #fff;
 }
-#translateModal .translation-engine-field {
-  padding: 12px;
-  border: 1px solid #dbe7e3;
-  border-radius: 9px;
-  background: #fff;
-}
-#translateModal .field-heading {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 10px;
-  margin-bottom: 7px;
-}
-#translateModal .field-heading label { margin: 0; color: #34534e; font-weight: 750; }
-#translateModal .translation-engine-field select { width: 100%; border-color: #c9ddd8; background: #f8fcfa; font-weight: 650; }
-#translateModal .translation-ai-hint {
-  margin-top: 7px;
-  padding: 7px 9px;
-  color: #51716a;
-  border-left: 3px solid #6fb6a9;
-  background: #f1f8f5;
-  font-size: 11px;
-  line-height: 1.45;
-}
-#translateModal .row input:disabled { color: #879591; background: #f0f5f3; cursor: not-allowed; }
 #translateModal .row {
   grid-template-columns: 1.15fr .85fr;
   gap: 12px;
@@ -2362,7 +2337,15 @@ button.ghost {
   padding: 12px;
   border-top: 1px solid #dbe6e2;
 }
-#translateModal #translateZh { min-width: 112px; }
+.agent-prompt {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  margin: 8px 0;
+  padding: 8px 10px;
+  line-height: 1.5;
+  resize: vertical;
+}
 #translateModal #restoreTranslation { color: #48645f; background: #fff; }
 #translateModal .translation-review {
   margin-top: 15px;
@@ -4431,39 +4414,6 @@ header .header-action:hover:not(:disabled) { border-color: #80bdb1; background: 
 /* 翻译模态框 */
 #translateModal .settings-modal-card {
   width: min(780px, 100%);
-}
-
-.translation-engine-field {
-  padding: 16px;
-  border: 1px solid rgba(19, 143, 135, 0.12);
-  border-radius: 10px;
-  background: #ffffff;
-  margin-bottom: 16px;
-}
-
-.field-heading {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  margin-bottom: 12px;
-}
-
-.field-heading label {
-  margin: 0;
-  color: #0d3835;
-  font-size: 13px;
-  font-weight: 700;
-}
-
-.translation-ai-hint {
-  margin-top: 12px;
-  padding: 12px 14px;
-  border-left: 3px solid #138f87;
-  background: rgba(19, 143, 135, 0.05);
-  color: #4a6862;
-  font-size: 12px;
-  line-height: 1.5;
-  border-radius: 0 6px 6px 0;
 }
 
 /* 模型状态 */

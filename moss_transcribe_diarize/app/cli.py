@@ -28,7 +28,6 @@ from .ffmpeg import (
     probe_video_size,
 )
 from .jobs import _apply_transcription_quality
-from .local_mt_translator import LocalMtTranslator
 from .speaker_labeler import SpeakerLabelingInfo, label_speakers
 from .text_translator import (
     PROTECTED_TERMS,
@@ -65,13 +64,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--pyannote-model", default="pyannote/speaker-diarization-3.1")
     parser.add_argument("--diarization-device", default="auto")
     parser.add_argument("--translate-base-url", default=None, help="OpenAI-compatible chat base URL for subtitle translation.")
-    parser.add_argument("--translate-model", default="local", help="Translator model name or local OPUS-MT CTranslate2 directory.")
+    parser.add_argument("--translate-model", default="local", help="Remote translation model name.")
     parser.add_argument("--translate-api-key", default="EMPTY")
     parser.add_argument("--translate-timeout", type=float, default=600.0)
-    parser.add_argument("--translate-provider", choices=["openai", "ollama", "opus-mt"], default="openai")
-    parser.add_argument("--translate-tokenizer-dir", default="models/opus-mt-en-zh", help="Tokenizer directory for --translate-provider opus-mt.")
-    parser.add_argument("--translate-device", default="auto", help="CTranslate2 device for --translate-provider opus-mt.")
-    parser.add_argument("--translate-compute-type", default="auto", help="CTranslate2 compute type for --translate-provider opus-mt.")
+    parser.add_argument("--translate-provider", choices=["openai", "ollama"], default="openai")
     parser.add_argument("--translate-batch-size", type=int, default=18)
     parser.add_argument("--translate-protected-terms", default="", help="Comma-separated terms that should stay untranslated.")
     parser.add_argument("--target-language", default="简体中文")
@@ -133,26 +129,17 @@ def main() -> None:
 
     translated = False
     translation_elapsed_sec = None
-    if args.translate_base_url or args.translate_provider == "opus-mt":
+    if args.translate_base_url:
         write_text(out_dir / "segments_original.json", export_json(segments))
         protected_terms = tuple(term.strip() for term in args.translate_protected_terms.split(",") if term.strip())
-        if args.translate_provider == "opus-mt":
-            model_dir = args.translate_model if args.translate_model != "local" else "models/opus-mt-en-zh-ct2-int8"
-            translator = LocalMtTranslator(
-                model_dir=model_dir,
-                tokenizer_dir=args.translate_tokenizer_dir,
-                device=args.translate_device,
-                compute_type=args.translate_compute_type,
-            )
-        else:
-            translator = TextTranslator(
-                base_url=args.translate_base_url,
-                model=args.translate_model,
-                api_key=args.translate_api_key,
-                timeout=args.translate_timeout,
-                provider=args.translate_provider,
-                protected_terms=protected_terms or tuple(PROTECTED_TERMS),
-            )
+        translator = TextTranslator(
+            base_url=args.translate_base_url,
+            model=args.translate_model,
+            api_key=args.translate_api_key,
+            timeout=args.translate_timeout,
+            provider=args.translate_provider,
+            protected_terms=protected_terms or tuple(PROTECTED_TERMS),
+        )
         translation_started = time.time()
 
         def print_translation_progress(done: int, total: int, batch_start: int, batch_count: int) -> None:

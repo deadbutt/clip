@@ -19,15 +19,12 @@ dependencies = [
   "fastapi>=0.115",
   "uvicorn>=0.30",
   "python-multipart>=0.0.9",
-  "sentencepiece>=0.2.0",
   "pypinyin>=0.53",
 ]
 
 [project.scripts]
 mtd-subtitle = "moss_transcribe_diarize.app.cli:main"
 mtd-subtitle-web = "moss_transcribe_diarize.app.web_cli:main"
-mtd-translate-opus-run = "moss_transcribe_diarize.app.opus_run_translator:main"
-mtd-live-overlay = "moss_transcribe_diarize.app.live_overlay:main"
 
 [project.optional-dependencies]
 live = ["streamlink>=8.6,<9"]

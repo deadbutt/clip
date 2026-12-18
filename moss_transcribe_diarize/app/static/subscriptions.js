@@ -145,7 +145,6 @@
     window.closeClips();
     $('proofreadModal').classList.add('is-hidden');
     $('alignmentModal').classList.add('is-hidden');
-    window.stopAlignmentPolling();
     window.stopPreviewPlayback();
     window.stopSubtitleSyncPolling();
     window.setVisible(view);

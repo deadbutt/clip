@@ -131,13 +131,6 @@ def _sha256_file(path: str | Path, *, chunk_size: int = 1024 * 1024) -> str:
     return digest.hexdigest()
 
 
-def _safe_media_stem(name: str) -> str:
-    stem = Path(str(name or "media")).stem
-    stem = _DISPLAY_NAME_ILLEGAL_RE.sub(" ", stem)
-    stem = re.sub(r"\s+", " ", stem).strip().strip(".")
-    return (stem[:80] or "media")
-
-
 class _AppendFileHandler(logging.Handler):
     """每条日志即开即写即关。
 
@@ -681,7 +674,7 @@ class JobRecord:
     phase_memory_mb: dict[str, float] = field(default_factory=dict)
     phase_gpu_memory_mb: dict[str, float] = field(default_factory=dict)
     error_kind: str | None = None
-    # 媒体库引用。input_path 指向 videos/ 中的唯一媒体文件，任务目录不再保存原视频。
+    # 媒体库兼容字段。新任务的 input_path 位于任务目录，旧任务仍可指向 videos/。
     media_id: str = ""
     media_hash: str = ""
     thumbnail_path: str | None = None
@@ -732,11 +725,29 @@ class JobRecord:
         return Path(self.job_dir) / "clips"
 
     @property
+    def agent_preview_version(self) -> str | None:
+        for index in (self.work_dir / "preview.json", Path(self.job_dir) / "agent" / "preview.json"):
+            try:
+                stat = index.stat()
+            except FileNotFoundError:
+                continue
+            return f"{stat.st_mtime_ns}-{stat.st_size}"
+        return None
+
+    @property
+    def work_dir(self) -> Path:
+        from .works import for_run
+        return for_run(Path(self.job_dir))
+
+    @property
     def job_path(self) -> Path:
         return Path(self.job_dir) / "job.json"
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
+        data["agent_preview_version"] = self.agent_preview_version
+        data["work_available"] = (self.work_dir / "preview.json").is_file()
+        data["work_dir"] = str(self.work_dir)
         possibly_truncated = (
             self.generated_tokens is not None
             and self.max_new_tokens > 0
@@ -934,70 +945,57 @@ class JobManager(ClipOperationsMixin):
         path = Path(media_path)
         return path.with_name(f"{path.stem}.media.json")
 
-    def _find_media_by_hash(self, digest: str) -> Path | None:
-        for path in self.videos_dir.glob(f"{digest}_*"):
-            if path.is_file() and not path.name.endswith((".cover.jpg", ".media.json")):
-                return path
-        return None
+    def _media_digest(self, path: Path) -> str:
+        stat = path.stat()
+        key = (str(path), stat.st_size, stat.st_mtime_ns)
+        if key not in self._media_hash_cache:
+            if len(self._media_hash_cache) >= 128:
+                self._media_hash_cache.pop(next(iter(self._media_hash_cache)))
+            self._media_hash_cache[key] = _sha256_file(path)
+        return self._media_hash_cache[key]
 
-    def _register_media(
-        self,
-        source_path: str | Path,
-        *,
-        media_name: str | None = None,
-    ) -> tuple[Path, dict[str, Any]]:
-        """Put a media file in videos/ and return its canonical path and metadata.
-
-        Source files are preserved; callers clean up their own staging files only
-        after the new task reference has been persisted.
-        A content hash makes repeated imports point at the same physical file.
-        """
-        source = Path(source_path)
-        if not source.is_file():
-            raise FileNotFoundError(str(source))
+    def _register_media(self, source_path: str | Path, job_dir: str | Path) -> tuple[Path, dict[str, Any]]:
+        """Store input under the job. Identical managed videos can share disk blocks."""
+        source = Path(source_path).resolve()
+        directory = Path(job_dir).resolve()
+        destination = directory / f"input{source.suffix.lower() or '.media'}"
         with self._media_lock:
-            source_stat = source.stat()
-            cache_key = (str(source.resolve()), int(source_stat.st_size), int(source_stat.st_mtime_ns))
-            digest = self._media_hash_cache.get(cache_key)
-            if digest is None:
-                digest = _sha256_file(source)
-                self._media_hash_cache[cache_key] = digest
-                # Keep this bounded during long-running batch imports.
-                if len(self._media_hash_cache) > 128:
-                    self._media_hash_cache.pop(next(iter(self._media_hash_cache)))
-            existing = self._find_media_by_hash(digest)
-            if existing is None:
-                suffix = source.suffix.lower() or ".media"
-                safe_name = _safe_media_stem(media_name or source.name)
-                destination = self.videos_dir / f"{digest}_{safe_name}{suffix}"
-                temporary = destination.with_name(f".{uuid.uuid4().hex}.importing")
-                try:
-                    shutil.copyfile(source, temporary)
+            digest = self._media_digest(source)
+            # Only link application-owned inputs. An external import must survive
+            # subsequent edits to the user's original file.
+            candidates = [Path(job.input_path) for job in self._jobs.copy().values() if job.media_hash == digest]
+            candidates.extend(self.videos_dir.glob(f"{digest}_*{source.suffix}"))
+            if source.parent == self.videos_dir / "live":
+                candidates.insert(0, source)
+            temporary = directory / f".{uuid.uuid4().hex}.importing"
+            try:
+                for candidate in candidates:
+                    if candidate == destination:
+                        continue
+                    try:
+                        candidate = candidate.resolve()
+                        if not (candidate.is_relative_to(self.runs_dir) or candidate.is_relative_to(self.videos_dir)):
+                            continue
+                        if candidate != source and self._media_digest(candidate) != digest:
+                            continue
+                        temporary.hardlink_to(candidate)
+                    except OSError:
+                        continue
                     temporary.replace(destination)
-                finally:
-                    temporary.unlink(missing_ok=True)
-                existing = destination
-            meta_path = self._media_meta_path(existing)
-            previous = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
-            metadata = {
-                **previous,
-                "media_id": digest[:16],
-                "media_hash": digest,
-                "name": previous.get("name") or media_name or source.name,
-                "filename": existing.name,
-                "path": str(existing),
-                "size": existing.stat().st_size,
-                "created_at": previous.get("created_at") or time.time(),
-                "duration_sec": previous.get("duration_sec") or probe_media_duration(existing),
-            }
-            cover = self._media_cover_path(existing)
-            _make_media_thumbnail(existing, cover)
-            metadata["thumbnail"] = str(cover) if cover.is_file() else None
-            self._media_meta_path(existing).write_text(
-                json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
-            self._media_list_cache = None
-            return existing, metadata
+                    break
+                else:
+                    if source.parent == directory:
+                        if source != destination:
+                            source.replace(destination)
+                    else:
+                        shutil.copyfile(source, temporary)
+                        temporary.replace(destination)
+            finally:
+                temporary.unlink(missing_ok=True)
+        cover = self._media_cover_path(destination)
+        _make_media_thumbnail(destination, cover)
+        return destination, {"media_id": digest[:16], "media_hash": digest,
+                             "thumbnail": str(cover) if cover.is_file() else None}
 
     def _attach_media(self, job: JobRecord, media_path: str | Path, metadata: dict[str, Any]) -> None:
         job.input_path = str(media_path)
@@ -1073,11 +1071,12 @@ class JobManager(ClipOperationsMixin):
         return target
 
     def finalize_uploaded_job(self, job: JobRecord, staged_path: str | Path | None = None) -> JobRecord:
-        """Move a completed upload into videos/ before it is queued."""
+        """Move a completed upload into the task directory before it is queued."""
         source = Path(staged_path or job.input_path)
-        media_path, metadata = self._register_media(source, media_name=job.media_name)
+        media_path, metadata = self._register_media(source, job.job_dir)
         self._attach_media(job, media_path, metadata)
-        source.unlink(missing_ok=True)
+        if source.resolve() != media_path:
+            source.unlink(missing_ok=True)
         return job
 
     def list_media(self) -> list[dict[str, Any]]:
@@ -1152,7 +1151,7 @@ class JobManager(ClipOperationsMixin):
         source_path = Path(source_path)
         job_dir = self.runs_dir / job_id
         job_dir.mkdir(parents=True, exist_ok=False)
-        input_path, metadata = self._register_media(source_path, media_name=media_name or source_path.name)
+        input_path, metadata = self._register_media(source_path, job_dir)
         job = JobRecord(
             id=job_id,
             status="queued",
@@ -1203,8 +1202,7 @@ class JobManager(ClipOperationsMixin):
         suffix = Path(filename).suffix or ".media"
         job_dir = self.runs_dir / job_id
         job_dir.mkdir(parents=True, exist_ok=False)
-        # Upload bytes are staged under the task until the request finishes;
-        # finalize_uploaded_job() then deduplicates and copies them to videos/.
+        # Upload bytes are staged under the task until the request finishes.
         input_path = job_dir / f".uploading{suffix}"
         job = JobRecord(
             id=job_id,
@@ -1417,7 +1415,7 @@ class JobManager(ClipOperationsMixin):
             except (psutil.Error, OSError):
                 memory_thread = None
         # Only inspect an already loaded allocator. CTranslate2, CUDA context,
-        # FFmpeg and llama-server allocations are outside PyTorch statistics.
+        # FFmpeg allocations are outside PyTorch statistics.
         # Importing torch solely for diagnostics changes cold-start latency.
         gpu_module = sys.modules.get("torch")
 
@@ -1551,8 +1549,8 @@ class JobManager(ClipOperationsMixin):
         if privacy not in {"public", "private", "unlisted"}:
             raise ValueError("privacy 必须是 public、private 或 unlisted")
         copyright_type = str(payload.get("copyright", current.get("copyright") or "original"))
-        if copyright_type not in {"original", "repost"}:
-            raise ValueError("copyright 必须是 original 或 repost")
+        if copyright_type not in {"original", "repost", "personal_view"}:
+            raise ValueError("请选择有效的 B 站创作声明")
         upload_variant = str(payload.get("upload_variant", current.get("upload_variant") or "original"))
         if upload_variant not in {"original", "processed"}:
             raise ValueError("upload_variant 必须是 original 或 processed")
@@ -1686,6 +1684,18 @@ class JobManager(ClipOperationsMixin):
 
     def delete_job(self, job_id: str) -> None:
         job = self.get_job(job_id)
+        directory = (self.runs_dir / job.id).resolve()
+        if directory.parent != self.runs_dir or directory != self.runs_dir / job.id or Path(job.job_dir).resolve() != directory:
+            raise RuntimeError("任务目录与转录目录不一致，无法删除")
+        legacy = directory / "agent"
+        if (legacy / "preview.json").is_file():
+            from .agent_subtitles import migrate_work
+            try:
+                migrate_work(directory)
+            except (ValueError, OSError) as exc:
+                raise RuntimeError(f"旧校订交付尚未完整迁入成片库，未删除粗任务：{exc}") from exc
+        if legacy.is_dir() and any(legacy.rglob("output.mp4")):
+            raise RuntimeError("旧任务里还有未登记的 Agent 成片，请先迁入成片库或单独保存，再删除转录任务")
         if job.status in RUNNING_STATES:
             self._cancelled_jobs.add(job_id)
             self._jobs.pop(job_id, None)
@@ -1705,7 +1715,7 @@ class JobManager(ClipOperationsMixin):
         self._video_size_cache.pop(job_id, None)
         self._progress_save_times.pop(job_id, None)
         self._cancelled_jobs.discard(job_id)
-        shutil.rmtree(job.job_dir, ignore_errors=True)
+        shutil.rmtree(directory, ignore_errors=True)
 
     def list_segments(self, job_id: str) -> list[dict[str, Any]]:
         """读取任务字幕段落(带词级 items)。
@@ -2275,40 +2285,46 @@ class JobManager(ClipOperationsMixin):
             raise RuntimeError("No subtitle segments are available for this job.")
 
         with self._translate_lock:
+            return self._translate_core(
+                job,
+                translator,
+                target_language=target_language,
+                mode=mode,
+                batch_size=batch_size,
+                engine=engine,
+                service=service,
+                protected_terms=protected_terms,
+            )
+
+    def _translate_core(
+        self,
+        job: JobRecord,
+        translator: Any,
+        *,
+        target_language: str = "简体中文",
+        mode: str = "replace",
+        batch_size: int | None = None,
+        engine: str | None = None,
+        service: dict[str, Any] | None = None,
+        protected_terms: tuple[str, ...] | None = None,
+    ) -> dict[str, Any]:
+        try:
             self._set_status(job, "translating", max(job.progress, 0.95), error=None)
-            try:
-                self._invalidate_alignment(job)
-                if not job.source_segments_path.exists():
-                    shutil.copyfile(job.segments_path, job.source_segments_path)
-                source_payload = json.loads(job.source_segments_path.read_text(encoding="utf-8"))
-                segments = [SubtitleSegment.from_dict(item) for item in source_payload]
-                pretranslation_skips = collect_pretranslation_skips(segments)
-                started = time.time()
-                translation_details = {
-                    "engine": engine or ("local" if getattr(translator, "provider", "") == "" else "ai"),
-                    "service": service,
-                }
+            self._invalidate_alignment(job)
+            if not job.source_segments_path.exists():
+                shutil.copyfile(job.segments_path, job.source_segments_path)
+            source_payload = json.loads(job.source_segments_path.read_text(encoding="utf-8"))
+            segments = [SubtitleSegment.from_dict(item) for item in source_payload]
+            pretranslation_skips = collect_pretranslation_skips(segments)
+            started = time.time()
+            translation_details = {
+                "engine": engine or "ai",
+                "service": service,
+            }
 
-                def update_translation_progress(done: int, total: int, batch_start: int, batch_count: int) -> None:
-                    ratio = 1.0 if total <= 0 else max(0.0, min(1.0, done / total))
-                    self.job_log(job, f"翻译进度 {done}/{total}（本批 {batch_count} 段，自第 {batch_start + 1} 段起）")
-                    job.translation_info = {
-                        **translation_details,
-                        "applied": False,
-                        "in_progress": True,
-                        "model": getattr(translator, "model", None),
-                        "target_language": target_language,
-                        "mode": mode,
-                        "done": done,
-                        "total": total,
-                        "pretranslation_skip_count": len(pretranslation_skips),
-                        "batch_start": batch_start,
-                        "batch_count": batch_count,
-                        "percent": round(ratio * 100, 1),
-                        "elapsed_sec": round(time.time() - started, 3),
-                    }
-                    self._set_status(job, "translating", 0.95 + 0.04 * ratio, error=None)
-
+            def update_translation_progress(done: int, total: int, batch_start: int, batch_count: int) -> None:
+                ratio = 1.0 if total <= 0 else max(0.0, min(1.0, done / total))
+                self.job_log(job, f"翻译进度 {done}/{total}（本批 {batch_count} 段，自第 {batch_start + 1} 段起）")
                 job.translation_info = {
                     **translation_details,
                     "applied": False,
@@ -2316,81 +2332,98 @@ class JobManager(ClipOperationsMixin):
                     "model": getattr(translator, "model", None),
                     "target_language": target_language,
                     "mode": mode,
-                    "done": 0,
-                    "total": len(segments),
+                    "done": done,
+                    "total": total,
                     "pretranslation_skip_count": len(pretranslation_skips),
-                    "percent": 0.0,
-                    "elapsed_sec": 0.0,
+                    "batch_start": batch_start,
+                    "batch_count": batch_count,
+                    "percent": round(ratio * 100, 1),
+                    "elapsed_sec": round(time.time() - started, 3),
                 }
-                self._touch(job, error=None)
-                translate_kwargs = {
-                    "target_language": target_language,
-                    "progress_callback": update_translation_progress,
-                }
-                if batch_size is not None:
-                    translate_kwargs["batch_size"] = batch_size
-                if protected_terms is not None:
-                    translate_kwargs["protected_terms"] = protected_terms
-                with self._measure_phase(job, "translation_model"):
-                    translations = translator.translate_segments(segments, **translate_kwargs)
-                elapsed = time.time() - started
-                usage = getattr(translator, "usage_totals", None)
-                if usage and usage.get("requests"):
-                    self.job_log(
-                        job,
-                        f"翻译 token 用量: 输入 {usage['prompt_tokens']} (缓存命中 {usage['cache_hit_tokens']}), "
-                        f"输出 {usage['completion_tokens']}, 共 {usage['requests']} 次请求",
-                    )
-                validation_issues = validate_translation_outputs(segments, translations)
-                translated = apply_translations(segments, translations, mode=mode)
-                self._write_subtitle_files(job, translated)
-                job.translation_info = {
-                    **translation_details,
-                    "applied": True,
-                    "in_progress": False,
-                    "model": getattr(translator, "model", None),
-                    "target_language": target_language,
-                    "mode": mode,
-                    "done": len(translated),
-                    "total": len(segments),
-                    "percent": 100.0,
-                    "elapsed_sec": round(elapsed, 3),
-                    "pretranslation_skip_count": len(pretranslation_skips),
-                    "pretranslation_skips": pretranslation_skips[:50],
-                    "validation_issue_count": len(validation_issues),
-                    "validation_issues": validation_issues[:20],
-                    "token_usage": dict(usage) if usage and usage.get("requests") else None,
-                }
-                job.status = "waiting_review"
-                job.progress = 0.95
-                self._touch(job, error=None)
-                return {
-                    "segments": [segment.to_dict() for segment in translated],
-                    "count": len(translated),
-                    "target_language": target_language,
-                    "mode": mode,
-                    "elapsed_sec": round(elapsed, 3),
-                    "pretranslation_skip_count": len(pretranslation_skips),
-                    "pretranslation_skips": pretranslation_skips[:50],
-                    "validation_issue_count": len(validation_issues),
-                    "validation_issues": validation_issues[:20],
-                }
-            except JobCancelled:
-                self._cancelled_jobs.discard(job.id)
-                job.translation_info = {**job.translation_info, "in_progress": False, "cancelled": True}
-                job.status = "waiting_review"
-                job.progress = max(job.progress, 0.95)
-                self._touch(job, error=None)
-                self.job_log(job, "翻译已取消，回到待校对")
-                return {"cancelled": True}
-            except Exception as exc:
-                job.translation_info = {
-                    **job.translation_info,
-                    "in_progress": False,
-                    "error": str(exc),
-                }
-                self._set_status(job, "waiting_review", max(job.progress, 0.95), error=f"Translation failed: {exc}")
-                raise
+                self._set_status(job, "translating", 0.95 + 0.04 * ratio, error=None)
+
+            job.translation_info = {
+                **translation_details,
+                "applied": False,
+                "in_progress": True,
+                "model": getattr(translator, "model", None),
+                "target_language": target_language,
+                "mode": mode,
+                "done": 0,
+                "total": len(segments),
+                "pretranslation_skip_count": len(pretranslation_skips),
+                "percent": 0.0,
+                "elapsed_sec": 0.0,
+            }
+            self._touch(job, error=None)
+            translate_kwargs = {
+                "target_language": target_language,
+                "progress_callback": update_translation_progress,
+            }
+            if batch_size is not None:
+                translate_kwargs["batch_size"] = batch_size
+            if protected_terms is not None:
+                translate_kwargs["protected_terms"] = protected_terms
+            with self._measure_phase(job, "translation_model"):
+                translations = translator.translate_segments(segments, **translate_kwargs)
+            elapsed = time.time() - started
+            usage = getattr(translator, "usage_totals", None)
+            if usage and usage.get("requests"):
+                self.job_log(
+                    job,
+                    f"翻译 token 用量: 输入 {usage['prompt_tokens']} (缓存命中 {usage['cache_hit_tokens']}), "
+                    f"输出 {usage['completion_tokens']}, 共 {usage['requests']} 次请求",
+                )
+            validation_issues = validate_translation_outputs(segments, translations)
+            translated = apply_translations(segments, translations, mode=mode)
+            self._write_subtitle_files(job, translated)
+            job.translation_info = {
+                **translation_details,
+                "applied": True,
+                "in_progress": False,
+                "model": getattr(translator, "model", None),
+                "target_language": target_language,
+                "mode": mode,
+                "done": len(translated),
+                "total": len(segments),
+                "percent": 100.0,
+                "elapsed_sec": round(elapsed, 3),
+                "pretranslation_skip_count": len(pretranslation_skips),
+                "pretranslation_skips": pretranslation_skips[:50],
+                "validation_issue_count": len(validation_issues),
+                "validation_issues": validation_issues[:20],
+                "token_usage": dict(usage) if usage and usage.get("requests") else None,
+            }
+            job.status = "waiting_review"
+            job.progress = 0.95
+            self._touch(job, error=None)
+            return {
+                "segments": [segment.to_dict() for segment in translated],
+                "count": len(translated),
+                "target_language": target_language,
+                "mode": mode,
+                "elapsed_sec": round(elapsed, 3),
+                "pretranslation_skip_count": len(pretranslation_skips),
+                "pretranslation_skips": pretranslation_skips[:50],
+                "validation_issue_count": len(validation_issues),
+                "validation_issues": validation_issues[:20],
+            }
+        except JobCancelled:
+            self._cancelled_jobs.discard(job.id)
+            job.translation_info = {**job.translation_info, "in_progress": False, "cancelled": True}
+            job.status = "waiting_review"
+            job.progress = max(job.progress, 0.95)
+            self._touch(job, error=None)
+            self.job_log(job, "翻译已取消，回到待校对")
+            return {"cancelled": True}
+        except Exception as exc:
+            job.translation_info = {
+                **job.translation_info,
+                "in_progress": False,
+                "error": str(exc),
+            }
+            self._set_status(job, "waiting_review", max(job.progress, 0.95), error=f"Translation failed: {exc}")
+            raise
 
     def restore_source_segments(self, job_id: str) -> dict[str, Any]:
         job = self.get_job(job_id)
@@ -3202,8 +3235,7 @@ class JobManager(ClipOperationsMixin):
                 save = generated_tokens is None or self._should_save_live_progress(job.id)
                 self._set_status(job, status, progress if progress is not None else job.progress, save=save)
 
-            # 人工平台字幕优先：URL 任务若有人工 CC，直接当文稿跳过 whisper；
-            # auto-CC 仍走转录。force_transcribe 可强制转录。
+            # 人工平台字幕可直接作为文稿，其他任务走 Whisper 转录。
             caption_segments = self._load_source_captions(job)
             if caption_segments is None:
                 self._apply_auto_max_new_tokens(job)
@@ -3218,7 +3250,9 @@ class JobManager(ClipOperationsMixin):
             # 显存不宽松时（后台 ollama/浏览器等常驻吃卡）强行并行会触发
             # 驱动 sysmem fallback，两个负载超线性互拖（实测 demucs 单独
             # 63s / 并行 281s）——改走转录后串行，反而更快更稳。
-            diarization_enabled = self._resolve_diarization_backend(job.diarization_backend) not in {"none", "off", "disabled"}
+            diarization_enabled = (
+                self._resolve_diarization_backend(job.diarization_backend) not in {"none", "off", "disabled"}
+            )
             demucs_needed = (
                 diarization_enabled
                 and job.speaker_count != 0
@@ -3387,6 +3421,7 @@ class JobManager(ClipOperationsMixin):
                     audio_path,
                     segments,
                     work_dir=job.job_dir,
+                    enabled=True,
                     # 未指定说话人数时给 pyannote 自动检测留空间（原值 2 会把
                     # 三人及以上素材静默压进两个标签）；显式指定时按指定值钳定。
                     max_speakers=resolved_speakers or 4,
@@ -3539,7 +3574,7 @@ class JobManager(ClipOperationsMixin):
         else:
             # 标题比下载先到时 on_title 已写入，这里只在没拿到标题时回退文件名。
             job.media_name = downloaded.name
-        media_path, metadata = self._register_media(downloaded, media_name=job.media_name)
+        media_path, metadata = self._register_media(downloaded, job.job_dir)
         self._attach_media(job, media_path, metadata)
         if result.thumbnail and result.thumbnail.is_file():
             try:
@@ -3553,7 +3588,8 @@ class JobManager(ClipOperationsMixin):
                     job.thumbnail_path = str(cover)
             except Exception:
                 logger.debug("download thumbnail conversion failed", exc_info=True)
-        downloaded.unlink(missing_ok=True)
+        if media_path.resolve() != downloaded.resolve():
+            downloaded.unlink(missing_ok=True)
         if result.thumbnail:
             result.thumbnail.unlink(missing_ok=True)
         job.download_info = {"completed": True, "filename": downloaded.name}

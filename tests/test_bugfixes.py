@@ -463,6 +463,8 @@ class UpdateSegmentsAlignsItemsTest(unittest.TestCase):
             source = Path(tmpdir) / "a.wav"
             source.write_bytes(b"audio")
             manager = JobManager(Path(tmpdir), _StubRunner(), prompt="p", max_length=64, max_new_tokens=8)
+            manager.pause_queue()
+            self.addCleanup(manager.shutdown)
             created = manager.create_job_from_file(str(source), "a.wav")
             job = created[0] if isinstance(created, tuple) else created
             manager._write_subtitle_files(job, [
@@ -490,6 +492,8 @@ class UpdateSegmentsAlignsItemsTest(unittest.TestCase):
             source = Path(tmpdir) / "a.wav"
             source.write_bytes(b"audio")
             manager = JobManager(Path(tmpdir), _StubRunner(), prompt="p", max_length=64, max_new_tokens=8)
+            manager.pause_queue()
+            self.addCleanup(manager.shutdown)
             created = manager.create_job_from_file(str(source), "a.wav")
             job = created[0] if isinstance(created, tuple) else created
             # 磁盘: 翻译后的段(中文文本 + 英文词级 items)
@@ -518,6 +522,8 @@ class ProofreadAppliesItemsAlignmentTest(unittest.TestCase):
             source = Path(tmpdir) / "a.wav"
             source.write_bytes(b"audio")
             manager = JobManager(Path(tmpdir), _StubRunner(), prompt="p", max_length=64, max_new_tokens=8)
+            manager.pause_queue()
+            self.addCleanup(manager.shutdown)
             created = manager.create_job_from_file(str(source), "a.wav")
             job = created[0] if isinstance(created, tuple) else created
             manager._write_subtitle_files(job, [
@@ -553,6 +559,8 @@ class ProofreadAppliesItemsAlignmentTest(unittest.TestCase):
             source = Path(tmpdir) / "a.wav"
             source.write_bytes(b"audio")
             manager = JobManager(Path(tmpdir), _StubRunner(), prompt="p", max_length=64, max_new_tokens=8)
+            manager.pause_queue()
+            self.addCleanup(manager.shutdown)
             created = manager.create_job_from_file(str(source), "a.wav")
             job = created[0] if isinstance(created, tuple) else created
             manager._write_subtitle_files(job, [

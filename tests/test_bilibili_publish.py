@@ -95,6 +95,29 @@ def wait_for_publish(jobs: FakeJobs, status: str):
     raise AssertionError(f"投稿没有进入 {status}，当前信息：{jobs.job.publish_info}")
 
 
+def test_publish_archived_work_without_transcription_job(tmp_path, monkeypatch):
+    work = tmp_path / "works" / "independent"
+    work.mkdir(parents=True)
+    (work / "output.mp4").write_bytes(b"only this finished video")
+    (work / "cover.jpg").write_bytes(b"cover")
+    (work / "preview.json").write_text(json.dumps({
+        "id": work.name, "title": "clip", "rows": [], "burned": True
+    }), encoding="utf-8")
+    uploads = []
+    def upload(video, cover, draft, credentials, update):
+        uploads.append((video, cover, draft["copyright"]))
+        return {"bvid": "BV_test", "url": "https://www.bilibili.com/video/BV_test"}
+    service, jobs, _ = make_service(tmp_path, uploader=upload)
+    monkeypatch.setattr(service, "categories", lambda: [{"tid": 12, "name": "测试分区"}])
+    service.submit_work(work.name, valid_payload(copyright="personal_view"))
+    service.shutdown()
+    assert uploads == [(work / "output.mp4", work / "cover.jpg", "personal_view")]
+    assert service.works.publish_draft(work.name)["bvid"] == "BV_test"
+    assert not jobs.job.publish_info
+    with pytest.raises(RuntimeError, match="已经提交"):
+        service.submit_work(work.name, valid_payload())
+
+
 def test_qr_login_persists_credentials_without_returning_them(tmp_path):
     replies = [
         {"code": 0, "data": {"url": "https://passport.test/?SESSDATA=sess-secret&bili_jct=csrf-secret&DedeUserID=42", "qrcode_key": "qr-key"}},

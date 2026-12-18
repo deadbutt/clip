@@ -20,8 +20,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from http.cookies import SimpleCookie
 from ctypes import wintypes
+from http.cookies import SimpleCookie
 from importlib import resources
 from pathlib import Path
 from typing import Any, Callable
@@ -136,6 +136,39 @@ def _safe_error(exc: BaseException) -> str:
     return message[:500]
 
 
+class WorkPublication:
+    """Keep covers and upload receipts with an independent work, never the ASR job."""
+
+    def __init__(self, root: Path):
+        self.root = root
+
+    def directory(self, work_id: str) -> Path:
+        from .works import work_dir
+        return work_dir(self.root, work_id)
+
+    def publish_draft(self, work_id: str) -> dict:
+        from .works import work_info
+        directory = self.directory(work_id)
+        receipt = directory / "publish.json"
+        if receipt.is_file():
+            return json.loads(receipt.read_text(encoding="utf-8"))
+        return {"title": work_info(directory)["title"], "description": "", "tags": [],
+                "status": "draft", "upload_variant": "processed"}
+
+    def update_publish_status(self, work_id: str, fields: dict) -> dict:
+        directory = self.directory(work_id)
+        record = {**self.publish_draft(work_id), **fields, "updated_at": time.time()}
+        temp = directory / f".publish-{uuid.uuid4().hex}.tmp"
+        try:
+            temp.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+            temp.replace(directory / "publish.json")
+        finally:
+            temp.unlink(missing_ok=True)
+        return record
+
+    update_publish_draft = update_publish_status
+
+
 class BilibiliPublishService:
     """Local QR login, credential management, and one-video upload coordinator."""
 
@@ -149,6 +182,7 @@ class BilibiliPublishService:
     ):
         self.store = CredentialStore(Path(config_dir) / "bilibili.auth")
         self.jobs = jobs
+        self.works = WorkPublication(Path(config_dir).parent / "works")
         self._requester = requester or self._request_json
         self._uploader = uploader or self._upload_with_library
         self._lock = threading.RLock()
@@ -369,9 +403,17 @@ class BilibiliPublishService:
         job = self.jobs.get_job(job_id)
         if job.status in RUNNING_STATES:
             raise RuntimeError("任务仍在处理中，完成后才能投稿")
+        return self._submit(job_id, payload, job=job)
+
+    def submit_work(self, work_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._submit(work_id, {**payload, "upload_variant": "processed"}, job=None)
+
+    def _submit(self, job_id: str, payload: dict[str, Any], *, job: Any) -> dict[str, Any]:
+        store = self.works if job is None else self.jobs
+        upload_key = "work:" + job_id if job is None else job_id
         if not self._credentials:
             raise RuntimeError("请先扫码登录 B 站账号")
-        current = self.jobs.publish_draft(job_id)
+        current = store.publish_draft(job_id)
         if current.get("status") == "uploading":
             raise RuntimeError("这个任务的视频投稿正在进行中")
         if current.get("status") == "interrupted" and not payload.get("confirm_uncertain_retry"):
@@ -403,8 +445,8 @@ class BilibiliPublishService:
         if tid not in valid_tids:
             raise ValueError("请选择有效的 B 站投稿分区")
         copyright_type = str(payload.get("copyright", current.get("copyright") or "original"))
-        if copyright_type not in {"original", "repost"}:
-            raise ValueError("请选择原创或转载")
+        if copyright_type not in {"original", "repost", "personal_view"}:
+            raise ValueError("请选择有效的 B 站创作声明")
         source = str(payload.get("source", current.get("source") or "")).strip()
         if copyright_type == "repost" and not source:
             raise ValueError("转载投稿需要填写来源")
@@ -416,43 +458,50 @@ class BilibiliPublishService:
         variant = str(payload.get("upload_variant", current.get("upload_variant") or "original"))
         if variant not in {"original", "processed"}:
             raise ValueError("投稿视频来源不正确")
-        media_path = Path(job.input_path).resolve()
-        if variant == "processed":
-            media_path = Path(job.output_path).resolve()
+        if job is None:
+            from .works import work_asset
+            directory = self.works.directory(job_id)
+            media_path = work_asset(directory, "output.mp4")
+            cover_path = work_asset(directory, "cover")
+        else:
+            media_path = Path(job.output_path if variant == "processed" else job.input_path).resolve()
+            cover_path = Path(job.thumbnail_path or "")
         if not media_path.is_file():
             raise ValueError("投稿视频文件不存在，请确认任务媒体或字幕成片仍在磁盘上")
         if media_path.suffix.lower() not in _SUPPORTED_VIDEO_SUFFIXES:
             raise ValueError("B 站投稿需要视频文件，当前任务的原始媒体不是受支持的视频格式")
-        cover_path = Path(job.thumbnail_path or "")
-        if not cover_path.is_file():
+        if job is not None and not cover_path.is_file():
             self.jobs._ensure_job_thumbnail(job)
             cover_path = Path(job.thumbnail_path or "")
         if not cover_path.is_file():
             raise ValueError("未找到视频封面，请先为这段视频生成封面")
-        draft = self.jobs.update_publish_draft(job_id, {
+        metadata = {
             "title": title, "description": description, "tags": tags,
             "tid": tid, "copyright": copyright_type, "source": source,
             "dynamic": dynamic, "upload_variant": variant,
-        })
+        }
         with self._lock:
-            existing = self._upload_threads.get(job_id)
+            existing = self._upload_threads.get(upload_key)
             if existing and existing.is_alive():
                 raise RuntimeError("这个任务的视频投稿正在进行中")
-            if any(thread.is_alive() for other_id, thread in self._upload_threads.items() if other_id != job_id):
+            if any(thread.is_alive() for other_id, thread in self._upload_threads.items() if other_id != upload_key):
                 raise RuntimeError("已有另一个 B 站投稿正在进行，请等它完成后再提交下一条")
-            self.jobs.update_publish_status(job_id, {
+            if store.publish_draft(job_id).get("status") != current.get("status"):
+                raise RuntimeError("投稿状态已变化，请先查看回执")
+            draft = store.update_publish_draft(job_id, metadata)
+            store.update_publish_status(job_id, {
                 "status": "uploading", "phase": "preparing", "progress": 0.0,
                 "error": "", "bvid": "", "aid": None, "url": "",
                 "started_at": time.time(), "finished_at": None,
             })
             thread = threading.Thread(
                 target=self._upload_worker,
-                args=(job_id, media_path, cover_path, draft, dict(self._credentials)),
+                args=(job_id, media_path, cover_path, draft, dict(self._credentials), store),
                 name=f"mtd-bilibili-{job_id[:8]}", daemon=True,
             )
-            self._upload_threads[job_id] = thread
+            self._upload_threads[upload_key] = thread
             thread.start()
-        return self.jobs.publish_draft(job_id)
+        return store.publish_draft(job_id)
 
     def submit_clips(self, job_id: str, clip_ids: list[str]) -> dict[str, Any]:
         """Queue explicitly selected rendered clips, one at a time."""
@@ -526,7 +575,8 @@ class BilibiliPublishService:
         if not title or len(title) > 80:
             raise ValueError("标题不能为空，且不能超过 80 个字符")
         tags = draft.get("tags") or []
-        if isinstance(tags, str): tags = [x for x in re.split(r"[,，\s]+", tags) if x]
+        if isinstance(tags, str):
+            tags = [x for x in re.split(r"[,，\s]+", tags) if x]
         if not tags or len(tags) > 10 or any(len(str(x)) > 20 for x in tags):
             raise ValueError("B 站投稿需要 1–10 个标签，每个标签不超过 20 个字符")
         if int(draft.get("tid") or 0) not in {item["tid"] for item in self.categories()}:
@@ -535,7 +585,8 @@ class BilibiliPublishService:
         if not cover_path.is_file():
             self.jobs._ensure_job_thumbnail(job)
             cover_path = Path(job.thumbnail_path or "")
-        if not cover_path.is_file(): raise ValueError("未找到切片封面")
+        if not cover_path.is_file():
+            raise ValueError("未找到切片封面")
         try:
             result = self._uploader(media_path, cover_path, draft, dict(self._credentials), lambda _p, _phase: None)
             info = {"status": "submitted", "bvid": result.get("bvid", ""), "aid": result.get("aid"), "url": result.get("url", ""), "error": ""}
@@ -547,7 +598,7 @@ class BilibiliPublishService:
             raise RuntimeError(info["error"]) from exc
 
     def _upload_worker(self, job_id: str, media_path: Path, cover_path: Path,
-                       draft: dict[str, Any], credentials: dict[str, str]) -> None:
+                       draft: dict[str, Any], credentials: dict[str, str], store: Any) -> None:
         last_progress = {"value": 0.0, "saved_at": 0.0}
 
         def update(progress: float, phase: str) -> None:
@@ -556,16 +607,16 @@ class BilibiliPublishService:
             if phase == last_progress.get("phase") and progress - last_progress["value"] < 0.02 and now - last_progress["saved_at"] < 1.0:
                 return
             last_progress.update(value=progress, phase=phase, saved_at=now)
-            self.jobs.update_publish_status(job_id, {"status": "uploading", "phase": phase, "progress": progress})
+            store.update_publish_status(job_id, {"status": "uploading", "phase": phase, "progress": progress})
 
         try:
             result = self._uploader(media_path, cover_path, draft, credentials, update)
             if not isinstance(result, dict) or not result.get("bvid"):
                 raise RuntimeError("B 站未返回稿件编号，请到创作中心核对投稿状态")
-            finalize_publish_result(self.jobs, job_id, result)
+            finalize_publish_result(store, job_id, result)
         except Exception as exc:
             logger.warning("Bilibili upload failed for job %s: %s", job_id, type(exc).__name__)
-            self.jobs.update_publish_status(job_id, {
+            store.update_publish_status(job_id, {
                 "status": "failed", "phase": last_progress.get("phase", "preparing"),
                 "progress": last_progress["value"], "error": _safe_error(exc), "finished_at": time.time(),
             })
@@ -604,7 +655,7 @@ class BilibiliPublishService:
             tid=int(draft["tid"]), title=str(draft["title"]), desc=str(draft.get("description") or ""),
             cover=picture, tags=list(draft["tags"]), original=draft.get("copyright") == "original",
             source=str(draft.get("source") or "") or None, dynamic=str(draft.get("dynamic") or "") or None,
-            subtitle={"open": 0, "lan": ""},
+            subtitle={"open": 0, "lan": ""}, watermark=True,
         )
 
         class SafeUploader(uploader_module.VideoUploader):
@@ -623,7 +674,15 @@ class BilibiliPublishService:
                     self.dispatch(VideoUploaderEvents.COVER_FAILED.value, {"err": exc})
                     raise
 
-        uploader = SafeUploader([page], meta, credential, cover=picture)
+        upload_meta = meta
+        if draft.get("copyright") == "personal_view":
+            # VideoMeta only represents original/repost. The creator center uses
+            # copyright 3 for a declaration without either attribution.
+            # The submission form sends only the ID. Caption text is added
+            # by Bilibili when the creator reads the published archive.
+            upload_meta = {**meta.__dict__(), "copyright": 3, "creation_statement": {"id": 4}}
+            upload_meta.pop("source", None)
+        uploader = SafeUploader([page], upload_meta, credential, cover=picture)
         uploaded: set[int] = set()
 
         def after_chunk(info: dict[str, Any]) -> None:
@@ -666,12 +725,18 @@ class BilibiliPublishService:
         return result
 
     def _recover_interrupted_uploads(self) -> None:
-        for job in self.jobs.list_jobs():
-            info = dict(job.publish_info or {})
+        records = [(self.jobs, job.id, job.publish_info or {}) for job in self.jobs.list_jobs()]
+        for path in self.works.root.glob("*/publish.json"):
+            try:
+                work_id = path.parent.name
+                records.append((self.works, work_id, self.works.publish_draft(work_id)))
+            except (ValueError, FileNotFoundError):
+                logger.warning("Cannot read publication receipt for %s", path.parent.name)
+        for store, target_id, info in records:
             if info.get("status") != "uploading":
                 continue
             phase = str(info.get("phase") or "preparing")
-            self.jobs.update_publish_status(job.id, {
+            store.update_publish_status(target_id, {
                 "status": "interrupted", "phase": phase,
                 "error": "服务重启导致投稿状态中断。请先到 B 站创作中心核对稿件，确认后再决定是否重试。",
                 "finished_at": time.time(),

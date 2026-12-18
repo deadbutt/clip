@@ -9,7 +9,9 @@ from moss_transcribe_diarize.subtitle import (
     regroup_sentences,
     regroup_sentences_from_words,
     subtitle_segments_from_transcript,
+    wrap_lines_to_weight,
 )
+from moss_transcribe_diarize.subtitle.postprocess import _text_weight
 
 
 class SubtitlePostprocessTest(unittest.TestCase):
@@ -324,6 +326,60 @@ class RegroupSentencesFromWordsTest(unittest.TestCase):
         texts = [s.text for s in segments]
         # 每个句末单元独立成行，疑似换人的短答没有被吸进上一行
         self.assertEqual(texts, ["Six figures plus?", "Yes.", "Easily.", "Very much."])
+
+
+class WrapLinesToWeightTest(unittest.TestCase):
+    """导出保底折行：WrapStyle 2 下喂给 ASS 的每行必须不超画面宽度。"""
+
+    def test_short_lines_pass_through(self):
+        self.assertEqual(wrap_lines_to_weight("hello world", 30), "hello world")
+
+    def test_wraps_english_at_word_boundaries(self):
+        wrapped = wrap_lines_to_weight("something I want to do for people too", 7.27)
+
+        lines = wrapped.split("\n")
+        self.assertGreater(len(lines), 1)
+        for line in lines:
+            self.assertLessEqual(_text_weight(line), 7.27)
+        # 词不被硬切（如 "peopl|e"），且无行尾空格
+        self.assertNotIn("peopl\n", wrapped + "\n")
+        self.assertNotRegex(wrapped.replace("\n", "|"), r"peopl\|e")
+        for line in lines:
+            self.assertEqual(line, line.strip())
+
+    def test_wraps_cjk_per_character(self):
+        wrapped = wrap_lines_to_weight("一二三四五六七八九十", 4)
+
+        for line in wrapped.split("\n"):
+            self.assertLessEqual(_text_weight(line), 4)
+
+    def test_hard_splits_unbreakable_long_token(self):
+        wrapped = wrap_lines_to_weight("abcdefghij", 3)
+
+        # 3 权重 = 6 个 ASCII 字符，无空格可断时按字符硬切
+        self.assertEqual(wrapped.split("\n"), ["abcdef", "ghij"])
+
+    def test_cjk_punctuation_never_starts_a_line(self):
+        # 行头禁则：闭合标点（：，。）不落行首，随上一行
+        text = "所以，我成为主播和创作音乐的最大动力就是：我想尽可能激励更多的人。就像你知道的那样。"
+        wrapped = wrap_lines_to_weight(text, 12)
+
+        for line in wrapped.split("\n"):
+            self.assertFalse(line[0] in "，。：；？！、…" if line else False, msg=line)
+        for line in wrapped.split("\n"):
+            self.assertLessEqual(_text_weight(line), 13.0)  # 预算+1 标点余量
+
+    def test_multiline_input_wrapped_per_line(self):
+        # 双语段"译文\n源文"：两行各自独立折行，不把两种语言混到一行
+        wrapped = wrap_lines_to_weight("译文一行很长很长很长很长很长\nsource line that is quite long indeed", 6)
+
+        lines = wrapped.split("\n")
+        cjk_lines = [line for line in lines if any("\u4e00" <= ch <= "\u9fff" for ch in line)]
+        ascii_lines = [line for line in lines if line and not any("\u4e00" <= ch <= "\u9fff" for ch in line)]
+        self.assertTrue(cjk_lines and ascii_lines)
+        for line in lines:
+            # 源文本两行各为纯 CJK/纯 ASCII，折行不应把两种语言混进同一行
+            self.assertLessEqual(_text_weight(line), 6)
 
 
 if __name__ == "__main__":

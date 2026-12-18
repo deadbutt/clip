@@ -49,8 +49,6 @@ const aiSettingsView = document.querySelector('#aiSettingsView');
 const openTranslateBtn = document.querySelector('#openTranslate');
 const closeTranslateBtn = document.querySelector('#closeTranslate');
 const translateModal = document.querySelector('#translateModal');
-const translateEngineSelect = document.querySelector('#translateEngine');
-const translateAiHintEl = document.querySelector('#translateAiHint');
 const llmServiceSummaryStateEl = document.querySelector('#llmServiceSummaryState');
 const openClipsBtn = document.querySelector('#openClips');
 const closeClipsBtn = document.querySelector('#closeClips');
@@ -174,12 +172,7 @@ const timelineClipLane = document.querySelector('#timelineClipLane');
 const timelinePlayhead = document.querySelector('#timelinePlayhead');
 const timelineGuide = document.querySelector('#timelineGuide');
 const timelineMeta = document.querySelector('#timelineMeta');
-const translateModeSelect = document.querySelector('#translateMode');
-const targetLanguageInput = document.querySelector('#targetLanguage');
-const translateZhBtn = document.querySelector('#translateZh');
 const translateStatusEl = document.querySelector('#translateStatus');
-const translateModelStatusEl = document.querySelector('#translateModelStatus');
-const translateProtectedTermsInput = document.querySelector('#translateProtectedTerms');
 const translateProgressMetaEl = document.querySelector('#translateProgressMeta');
 const translateProgressTextEl = document.querySelector('#translateProgressText');
 const translateProgressEl = document.querySelector('#translateProgress');
@@ -212,24 +205,12 @@ const proofreadModal = document.querySelector('#proofreadModal');
 const openAlignmentBtn = document.querySelector('#openAlignment');
 const closeAlignmentBtn = document.querySelector('#closeAlignment');
 const alignmentModal = document.querySelector('#alignmentModal');
-const alignmentModelStatusEl = document.querySelector('#alignmentModelStatus');
-const alignmentRunBtn = document.querySelector('#alignmentRun');
 const alignmentApplyBtn = document.querySelector('#alignmentApply');
 const alignmentStatusEl = document.querySelector('#alignmentStatus');
 const alignmentSelectionMetaEl = document.querySelector('#alignmentSelectionMeta');
-const alignmentProgressMetaEl = document.querySelector('#alignmentProgressMeta');
-const alignmentProgressTextEl = document.querySelector('#alignmentProgressText');
-const alignmentProgressEl = document.querySelector('#alignmentProgress');
-const alignmentProgressBarEl = document.querySelector('#alignmentProgressBar');
-const proofreadModelStatusEl = document.querySelector('#proofreadModelStatus');
-const proofreadRunBtn = document.querySelector('#proofreadRun');
 const proofreadApplyBtn = document.querySelector('#proofreadApply');
 const proofreadStatusEl = document.querySelector('#proofreadStatus');
 const proofreadSelectionMetaEl = document.querySelector('#proofreadSelectionMeta');
-const proofreadProgressMetaEl = document.querySelector('#proofreadProgressMeta');
-const proofreadProgressTextEl = document.querySelector('#proofreadProgressText');
-const proofreadProgressEl = document.querySelector('#proofreadProgress');
-const proofreadProgressBarEl = document.querySelector('#proofreadProgressBar');
 const proofreadTermSectionEl = document.querySelector('#proofreadTermSection');
 const proofreadTermsAllEl = document.querySelector('#proofreadTermsAll');
 const proofreadTermsMetaEl = document.querySelector('#proofreadTermsMeta');
@@ -260,9 +241,7 @@ const llmProfileTestResultEl = document.querySelector('#llmProfileTestResult');
 let llmProfiles = [];
 let llmEditingProfileId = null;
 let proofreadResult = null;
-let proofreadPollTimer = null;
 let alignmentResult = null;
-let alignmentPollTimer = null;
 let jobs = [];
 let batchMode = false;
 const selectedBatchJobs = new Set();
@@ -273,9 +252,6 @@ let pendingIdCounter = 0;
 let pollTimer = null;
 let runtimeChecked = false;
 let ffmpegAvailable = false;
-let translatorAvailable = false;
-let translatorInfo = {};
-let translatorRegistry = {};
 let activeSegmentIndex = -1;
 let assPlayRes = { x: 1920, y: 1080 };
 let layoutFitFrame = 0;
@@ -340,6 +316,83 @@ const TABLE_ROW_HEIGHT = 52;
 const TABLE_BUFFER_ROWS = 24;
 const TIMELINE_BUFFER_PX = 700;
 const assFontLineHeightFactor = 1.448;
+// 与后端 subtitle/export.py 保持一致：ASS 样式行 MarginL/R=48+48，
+// ASCII 实际均宽略高于 0.5em，预算留 10% 安全余量。
+const assStyleMarginLR = 96;
+const charWidthSafety = 1.1;
+
+function charWeight(ch) {
+  return ch.codePointAt(0) > 0x2e7f ? 1 : 0.5;
+}
+
+function textWeight(text) {
+  let weight = 0;
+  for (const ch of String(text || '')) weight += charWeight(ch);
+  return weight;
+}
+
+function displayLineBudgetWeight(playResX, fontSize) {
+  const usable = Math.max(80, (Number(playResX) || 0) - assStyleMarginLR);
+  return Math.max(3, usable / (Math.max(8, Number(fontSize) || 48) * charWidthSafety));
+}
+
+function splitTokenPieces(token, budget) {
+  if (textWeight(token) <= budget) return [token];
+  const pieces = [];
+  let buffer = '';
+  let weight = 0;
+  for (const ch of token) {
+    const charW = charWeight(ch);
+    if (buffer && weight + charW > budget) {
+      pieces.push(buffer);
+      buffer = ch;
+      weight = charW;
+    } else {
+      buffer += ch;
+      weight += charW;
+    }
+  }
+  if (buffer) pieces.push(buffer);
+  return pieces;
+}
+
+// 贪心词级折行，逻辑与后端 wrap_lines_to_weight 对齐：
+// 英文按词断行、CJK 逐字断行、单个词超预算才硬切，保证单行不超宽。
+function wrapDisplayLines(text, budget) {
+  const out = [];
+  for (const raw of String(text || '').split('\n')) {
+    const line = raw.trim();
+    if (!line) continue;
+    if (textWeight(line) <= budget) {
+      out.push(line);
+      continue;
+    }
+    let current = '';
+    let currentW = 0;
+    const re = /(\s*)(\S+)/g;
+    let match;
+    while ((match = re.exec(line)) !== null) {
+      let gap = match[1];
+      for (const piece of splitTokenPieces(match[2], budget)) {
+        const weight = textWeight(piece);
+        const joiner = current && gap ? ' ' : '';
+        const add = weight + (joiner ? 0.5 : 0);
+        if (current && currentW + add > budget) {
+          out.push(current);
+          current = piece;
+          currentW = weight;
+          gap = '';
+        } else {
+          current += joiner + piece;
+          currentW += add;
+        }
+        gap = '';
+      }
+    }
+    if (current) out.push(current);
+  }
+  return out.join('\n');
+}
 const speakerPalette = ['#ffffff', '#ffe75b', '#8ff286', '#ffa7bb', '#ffd700', '#6bb5ff', '#db8eff', '#d8d8d8'];
 const RENDER_PROGRESS_BASE = 0.95;
 const RENDER_PROGRESS_SPAN = 0.049;
@@ -371,9 +424,6 @@ async function refreshRuntime() {
     const data = await res.json();
     runtimeChecked = true;
     ffmpegAvailable = !!(data.ffmpeg && data.ffmpeg.available);
-    translatorAvailable = !!(data.translator && data.translator.available);
-    translatorInfo = data.translator || {};
-    translatorRegistry = data.translators || {};
     runtimeEl.textContent = ffmpegAvailable ? 'FFmpeg 可用' : 'FFmpeg 缺失';
     runtimeEl.className = 'pill ' + (ffmpegAvailable ? 'ok' : 'bad');
     updateTranslateAction();
@@ -385,8 +435,6 @@ async function refreshRuntime() {
   } catch (err) {
     runtimeChecked = true;
     ffmpegAvailable = false;
-    translatorAvailable = false;
-    translatorInfo = {};
     runtimeEl.textContent = 'API 连接失败';
     runtimeEl.className = 'pill bad';
     updateTranslateAction();
@@ -416,7 +464,7 @@ function applySpeakerDefaults(defaults) {
 
 const termEditors = new Map();
 
-function setupTermEditors(ids, endpoint, hint) {
+function setupTermEditors(ids, endpoint, hint, onChange) {
   const editors = ids.map((id) => ({
     input: document.getElementById(id),
     edit: document.getElementById(id + 'Edit'),
@@ -459,6 +507,7 @@ function setupTermEditors(ids, endpoint, hint) {
         }
         state.loaded = true;
         render();
+        onChange?.();
         if (editor.editing) editor.input.focus();
       } catch (error) {
         editor.status.textContent = '操作失败：' + error.message + '，请重试。';
@@ -472,6 +521,7 @@ function setupTermEditors(ids, endpoint, hint) {
     state.terms = terms;
     state.loaded = true;
     render();
+    onChange?.();
   }).catch((error) => {
     editors.forEach((editor) => { editor.status.textContent = '读取失败：' + error.message + '，点击修改重试。'; });
   }).finally(() => editors.forEach((editor) => { editor.edit.disabled = false; }));
@@ -506,7 +556,6 @@ function openAiSettings() {
   closePublish();
   closeClips();
   proofreadModal.classList.add('is-hidden');
-  stopAlignmentPolling();
   alignmentModal.classList.add('is-hidden');
   setVisible(aiSettingsView);
   loadLlmProfiles();
@@ -515,12 +564,55 @@ function closeAiSettings() {
   if (currentJob) renderCurrentJob(currentJob, { skipSegments: true });
   else showImportView({ clearDraft: false });
 }
-function openTranslate() {
-  closePublish();
-  loadLlmProfiles();
-  updateTranslateAction();
-  translateModal.classList.remove('is-hidden');
+function updateAgentPrompts() {
+  if (!currentJob) return;
+  const dir = (currentJob.job_dir || `runs/${currentJob.id}`).replaceAll('\\', '/').replace(/\/+$/, '');
+  const media = currentJob.files?.media || currentJob.input_path;
+  const source = media ? `原片：${media}` : '原片位置见任务 job.json 的 input_path。';
+  const workDir = (currentJob.work_dir || `works/${currentJob.id}`).replaceAll('\\', '/').replace(/\/+$/, '');
+  const review = `${workDir}/reviewed.json`;
+  document.querySelector('#proofreadPrompt').value = [
+    '$subtitle-proofread',
+    `任务：${dir}`, source,
+    `请对照原片校对转录、说话人和重叠对白，结合编辑器已保存的修改。在 ${review} 继续审校，使用 agent_subtitles deliver 交付到成片库，并列出仍需确认的时间点。`,
+  ].join('\n');
+  const terms = termEditors.get('translateProtectedTerms')?.terms || [];
+  const translate = [
+    '$subtitle-translate',
+    `任务：${dir}`, source,
+    `请将 ${review} 的台词译成简体中文。如果还没有审校稿，先用 $subtitle-proofread 对照原片校对。复核抢话，使用 agent_subtitles deliver 更新成片库中的作品，沿用已交付范围。`,
+  ];
+  if (terms.length) translate.push(`翻译时保留以下词的原文：${terms.join('、')}。`);
+  if (document.querySelector('#agentBurn').checked) {
+    translate.push('在 deliver 命令加 --burn，到「成片库」打开作品并抽查最终成片。');
+  } else translate.push('这次只交付字幕，不烧录视频。');
+  document.querySelector('#translatePrompt').value = translate.join('\n');
 }
+
+async function prepareAgentHandoff(modal) {
+  if (!currentJob || RUNNING_STATES.has(currentJob.status)) return false;
+  const jobId = currentJob.id;
+  if (!(await saveSegments()) || currentJob?.id !== jobId) return false;
+  closePublish();
+  updateAgentPrompts();
+  modal.querySelector('[data-agent-copy] + [role="status"]').textContent = '';
+  modal.classList.remove('is-hidden');
+  return true;
+}
+
+async function copyAgentPrompt(button) {
+  const input = document.getElementById(button.dataset.agentCopy);
+  const status = button.nextElementSibling;
+  try {
+    await navigator.clipboard.writeText(input.value);
+    status.textContent = '已复制，可粘贴到 agent 对话。';
+  } catch {
+    input.focus();
+    input.select();
+    status.textContent = '已选中请求，请手动复制。';
+  }
+}
+
 function closeTranslate() { translateModal.classList.add('is-hidden'); }
 function openClips() {
   closePublish();
@@ -683,7 +775,7 @@ async function openPublishDraft() {
     if (data.cover_available) {
       publishCoverPreview.src = apiUrl(`api/jobs/${currentJob.id}/thumbnail`);
       publishCoverPreview.classList.remove('is-hidden');
-      publishCoverStatus.textContent = '投稿时将使用这张媒体库封面';
+      publishCoverStatus.textContent = '投稿时将使用这张视频封面';
     } else {
       publishCoverPreview.removeAttribute('src');
       publishCoverPreview.classList.add('is-hidden');
@@ -1152,7 +1244,11 @@ openSettingsBtn.addEventListener('click', openSettings);
 openAiSettingsBtn.addEventListener('click', openAiSettings);
 backFromAiSettingsBtn.addEventListener('click', closeAiSettings);
 closeSettingsBtn.addEventListener('click', closeSettings);
-openTranslateBtn.addEventListener('click', openTranslate);
+openTranslateBtn.addEventListener('click', () => prepareAgentHandoff(translateModal));
+document.querySelector('#agentBurn').addEventListener('change', updateAgentPrompts);
+document.querySelectorAll('[data-agent-copy]').forEach((button) => {
+  button.addEventListener('click', () => copyAgentPrompt(button));
+});
 closeTranslateBtn.addEventListener('click', closeTranslate);
 openPublishBtn?.addEventListener('click', openPublishDraft);
 closePublishBtn?.addEventListener('click', closePublish);
@@ -1231,12 +1327,10 @@ publishCoverCandidates?.addEventListener('click', async (event) => {
   }
 });
 openProofreadBtn.addEventListener('click', openProofreadModal);
-closeProofreadBtn.addEventListener('click', () => { stopProofreadPolling(); proofreadModal.classList.add('is-hidden'); });
-proofreadRunBtn.addEventListener('click', runProofread);
+closeProofreadBtn.addEventListener('click', () => proofreadModal.classList.add('is-hidden'));
 proofreadApplyBtn.addEventListener('click', () => applyProofreadSelection());
 openAlignmentBtn.addEventListener('click', openAlignmentModal);
-closeAlignmentBtn.addEventListener('click', () => { stopAlignmentPolling(); alignmentModal.classList.add('is-hidden'); });
-alignmentRunBtn.addEventListener('click', runAlignmentCheck);
+closeAlignmentBtn.addEventListener('click', () => alignmentModal.classList.add('is-hidden'));
 alignmentApplyBtn.addEventListener('click', () => applyAlignmentFixes());
 proofreadTermsAllEl.addEventListener('change', () => toggleProofreadGroup('term'));
 proofreadTyposAllEl.addEventListener('change', () => toggleProofreadGroup('typo'));
@@ -1263,10 +1357,7 @@ translateModal.addEventListener('click', (event) => {
   if (event.target === translateModal) closeTranslate();
 });
 alignmentModal.addEventListener('click', (event) => {
-  if (event.target === alignmentModal) {
-    stopAlignmentPolling();
-    alignmentModal.classList.add('is-hidden');
-  }
+  if (event.target === alignmentModal) alignmentModal.classList.add('is-hidden');
 });
 clipsModal.addEventListener('click', (event) => {
   if (event.target === clipsModal) closeClips();
@@ -1515,8 +1606,6 @@ if (toggleClipExportBtn) toggleClipExportBtn.addEventListener('click', () => {
   toggleClipExportBtn.textContent = selectAll ? '取消全选' : '一键全选';
   renderClipQueue();
 });
-translateZhBtn.addEventListener('click', translateCurrentSubtitles);
-translateEngineSelect?.addEventListener('change', updateTranslateAction);
 restoreTranslationBtn.addEventListener('click', restoreSourceSubtitles);
 translationReviewListEl.addEventListener('click', (event) => {
   const button = event.target.closest('[data-review-action]');
@@ -1902,7 +1991,9 @@ function renderJobList() {
     const outputKinds = job.status === 'downloaded' ? [['media', '原视频']] : EDIT_STATES.has(job.status)
       ? [['srt', 'SRT'], ['ass', 'ASS'], ['transcript', 'TXT']].concat(job.status === 'done' ? [['mp4', 'MP4']] : [])
       : [];
-    const outputLinks = outputKinds.length
+    const outputLinks = job.work_available
+      ? `<div class="task-output-row"><a href="?work=${encodeURIComponent(job.id)}">在成片库查看校订版 ↗</a></div>`
+      : outputKinds.length
       ? `<div class="task-output-row"><span class="task-output-label">OUTPUT</span>${outputKinds.map(([kind, label]) => `<a href="${apiUrl(`api/jobs/${job.id}/download?kind=${kind}`)}" target="_blank" rel="noreferrer">${label}</a>`).join('<span class="meta">·</span>')}</div>`
       : '';
     return `
@@ -1910,7 +2001,7 @@ function renderJobList() {
         <div class="task-thumb">${job.files && job.files.thumbnail ? `<img src="${apiUrl(`api/jobs/${job.id}/thumbnail`)}" alt="" loading="lazy" />` : '<span aria-hidden="true">▶</span>'}</div>
         <div class="task-row">
           <div class="task-name"><input class="task-select" type="checkbox" data-batch-select="${escapeHtml(job.id)}" ${selectedBatchJobs.has(job.id) ? 'checked' : ''} aria-label="选择任务" />${sourceBadge}${escapeHtml(job.media_name || 'input.media')}</div>
-          <span class="${statusClass(job.status)}">${statusLabel(job.status)}</span>
+          <span class="${statusClass(job.status)}">${job.work_available && job.status === 'waiting_review' ? '已有校订版' : statusLabel(job.status)}</span>
         </div>
         <div class="task-id meta">${escapeHtml(job.id)}</div>
         ${dlInfo}
@@ -2010,7 +2101,6 @@ function showImportView(options = {}) {
   closeSettings();
   closeTranslate();
   proofreadModal.classList.add('is-hidden');
-  stopAlignmentPolling();
   alignmentModal.classList.add('is-hidden');
   closeClips();
   setEditorDirty(false);
@@ -2108,7 +2198,10 @@ async function showEditor(job, options = {}) {
 
 function updateEditorChrome(job) {
   selectedNameEl.textContent = job.media_name || 'input.media';
-  taskStatusEl.textContent = statusLabel(job.status);
+  const workLink = document.getElementById('openJobWork');
+  workLink.href = '?work=' + encodeURIComponent(job.id);
+  workLink.classList.toggle('is-hidden', !job.work_available);
+  taskStatusEl.textContent = job.work_available && job.status === 'waiting_review' ? '已有校订版' : statusLabel(job.status);
   taskStatusEl.className = statusClass(job.status);
   taskUsageEl.textContent = tokenUsageSummary(job);
   taskParamsEl.textContent = parameterSummary(job);
@@ -2135,7 +2228,7 @@ function updateRenderAction(job) {
     renderBtn.textContent = '检测 FFmpeg...';
   } else {
     renderBtn.disabled = !ffmpegAvailable || isRendering;
-    renderBtn.textContent = isRendering ? '烧录中...' : ffmpegAvailable ? '烧录视频' : 'FFmpeg 不可用';
+    renderBtn.textContent = isRendering ? '烧录中...' : ffmpegAvailable ? '烧录编辑器字幕' : 'FFmpeg 不可用';
   }
 }
 
@@ -2183,13 +2276,6 @@ function updateTranslateProgress(job) {
 
 function renderTranslationReview(jobOrPayload) {
   const translation = translationPayload(jobOrPayload);
-  const engineName = translation.engine || translation.translation_engine;
-  if (engineName === 'local' || engineName === 'hy-mt') {
-    translationReviewEl.classList.add('is-hidden');
-    translationReviewMetaEl.textContent = '';
-    translationReviewListEl.innerHTML = '';
-    return;
-  }
   const issues = Array.isArray(translation.validation_issues) ? translation.validation_issues : [];
   const skips = Array.isArray(translation.pretranslation_skips) ? translation.pretranslation_skips : [];
   const reviewItems = [
@@ -2331,7 +2417,12 @@ async function startRerunDraft() {
 }
 
 function setVisible(view) {
-  if (view.id !== 'liveView' && window.stopLiveViewer) window.stopLiveViewer();
+  if (view.id !== 'worksView' && !document.getElementById('worksView').classList.contains('is-hidden')) {
+    document.getElementById('reviewPlayer').pause();
+    const url = new URL(location.href);
+    url.searchParams.delete('work'); url.searchParams.delete('view');
+    history.replaceState(null, '', url);
+  }
   document.querySelectorAll('section.content > .view').forEach((item) => item.classList.toggle('is-hidden', item !== view));
   if (window.updateShell) window.updateShell(view);
 }
@@ -2363,12 +2454,9 @@ async function cancelJobById(jobId) {
 }
 
 async function deleteJob(jobId) {
-  // 删除不可恢复（整个 job 目录含媒体/字幕/剪辑），必须确认；
-  // 删的是当前打开的任务且带未保存修改时给出更重的警告。
   const deletingCurrent = currentJob && currentJob.id === jobId;
-  const message = deletingCurrent && editorDirty
-    ? '确定删除该任务？任务产物与未保存的字幕修改都会一并丢失。'
-    : '确定删除该任务？媒体、字幕与剪辑产物会一并删除，不可恢复。';
+  let message = '确定删除这个粗转录任务？只存在任务目录里的原片、初稿及未迁移的旧交付也会删除。成片库里的作品仍可播放；如需以后重新烧录，请先确认未烧字幕的原片已另存。';
+  if (deletingCurrent && editorDirty) message += '当前未保存的字幕修改也会丢失。';
   if (!window.confirm(message)) return;
   const res = await fetch(apiUrl(`api/jobs/${jobId}`), { method: 'DELETE' });
   if (!res.ok) return;
@@ -2454,6 +2542,14 @@ async function loadSegments(jobId, options = {}) {
       headers['If-None-Match'] = segmentsEtag.etag;
     }
     const res = await fetch(apiUrl(`api/jobs/${jobId}/segments`), { cache: 'no-store', headers });
+    if (currentJob?.id !== jobId) return false;
+    const reviewVersion = res.headers.get('X-Agent-Preview');
+    if (reviewVersion !== null && currentJob.agent_preview_version !== reviewVersion) {
+      currentJob.agent_preview_version = reviewVersion;
+      fetch(apiUrl(`api/jobs/${jobId}`), {cache: 'no-store'}).then(res => res.ok && res.json()).then(job => {
+        if (job && currentJob?.id === jobId) { currentJob.work_available = job.work_available; updateEditorChrome(currentJob); }
+      }).catch(() => {});
+    }
     if (res.status === 304) {
       // 服务器侧 segments.json 没变：不解析、不深比较、不重渲染。
       // 不动 editorDirty——force 同步时若带本地编辑，说明服务器没有新东西，脏状态如实保留。
@@ -4399,7 +4495,10 @@ function updateSubtitlePreview(segments) {
     showSpeaker && segment.speaker ? speakerDisplayName(segment.speaker) + ': ' + segment.text : segment.text
   ));
   const scale = assScriptScale();
-  subtitleOverlay.textContent = lines.join('\\n');
+  // 竖屏等窄画面按 PlayRes 宽度+字号折行，保证预览每行都看得见
+  //（与后端 export_ass 预算一致；CSS pre-wrap 再兜一层）。
+  const lineBudget = displayLineBudgetWeight(assPlayRes.x || preview.videoWidth, fontSize);
+  subtitleOverlay.textContent = lines.map((line) => wrapDisplayLines(line, lineBudget)).join('\n');
   subtitleOverlay.style.fontFamily = `'${fontName}', sans-serif`;
   subtitleOverlay.style.fontSize = Math.max(10, fontSize * scale / assFontLineHeightFactor) + 'px';
   subtitleOverlay.style.lineHeight = String(assFontLineHeightFactor);
@@ -4533,33 +4632,11 @@ function activeLlmProfile() {
 }
 
 function updateProofreadAction() {
-  const busy = currentJob && RUNNING_STATES.has(currentJob.status);
-  const proofBusy = busy && currentJob && currentJob.proofread && currentJob.proofread.in_progress;
-  const active = activeLlmProfile();
-  proofreadRunBtn.disabled = !currentJob || busy || !active;
-  proofreadRunBtn.textContent = proofBusy ? '校对中...' : (active ? '开始校对' : '未配置 AI 服务');
-  openProofreadBtn.disabled = !currentJob;
-  const target = currentJob && currentJob.translation && currentJob.translation.source_available ? '英文源稿（译文不受影响，应用后需重新翻译）' : '当前字幕稿';
-  proofreadModelStatusEl.textContent = active
-    ? `已激活：${active.name} · ${active.model || '默认模型'}。校对目标：${target}。`
-    : '未配置 AI 服务。请到 设置 → AI 服务 添加并激活一个 API 配置。';
+  openProofreadBtn.disabled = !currentJob || RUNNING_STATES.has(currentJob.status);
 }
 
 function updateAlignmentAction() {
-  const busy = currentJob && RUNNING_STATES.has(currentJob.status);
-  const alignmentBusy = busy && currentJob && currentJob.alignment && currentJob.alignment.in_progress;
-  const active = activeLlmProfile();
-  const translation = (currentJob && currentJob.translation) || {};
-  const translated = !!(translation.source_available || (translation.applied && !translation.in_progress));
-  openAlignmentBtn.disabled = !currentJob || !translated;
-  alignmentRunBtn.disabled = !currentJob || busy || !translated || !active;
-  alignmentRunBtn.textContent = alignmentBusy
-    ? '校对中...' : (active ? '开始校对译文' : '未配置 AI 服务');
-  alignmentModelStatusEl.textContent = !translated
-    ? '当前任务尚未翻译，完成翻译后才能校对译文。'
-    : active
-      ? `已激活：${active.name} · ${active.model || '默认模型'}。将源稿与当前译文逐段对照。`
-      : '未配置 AI 服务。请到 设置 → AI 服务 添加并激活一个 API 配置。';
+  openAlignmentBtn.classList.toggle('is-hidden', !currentJob?.alignment?.result_available);
   updateAlignmentSelection();
 }
 
@@ -4573,33 +4650,26 @@ function clearProofreadPanel(message) {
   proofreadTyposMetaEl.textContent = '';
   proofreadTermsMetaEl.textContent = '';
   proofreadStatusEl.textContent = message;
-  updateProofreadAction();
+  updateProofreadSelection();
 }
 
-function openProofreadModal() {
-  updateProofreadAction();
-  proofreadModal.classList.remove('is-hidden');
-  if (!currentJob) return;
-  const proof = currentJob.proofread || {};
-  if (proof.result_available) {
-    loadProofreadResult();
-  } else {
-    clearProofreadPanel('本任务还没有校对结果，点击"开始校对"生成。');
-  }
-}
-
-async function loadProofreadResult() {
-  if (!currentJob) return;
+async function openProofreadModal() {
+  if (!(await prepareAgentHandoff(proofreadModal))) return;
+  const hasHistory = !!currentJob.proofread?.result_available;
+  document.querySelector('#proofreadHistory').classList.toggle('is-hidden', !hasHistory);
+  clearProofreadPanel(hasHistory ? '正在读取已有校对记录…' : '');
+  if (!hasHistory) return;
+  const jobId = currentJob.id;
   try {
-    const res = await fetch(apiUrl(`api/jobs/${currentJob.id}/proofread`));
-    if (!res.ok) {
-      clearProofreadPanel('本任务还没有校对结果，点击"开始校对"生成。');
-      return;
-    }
+    const res = await fetch(apiUrl(`api/jobs/${jobId}/proofread`));
+    if (!res.ok) throw new Error('读取失败');
     const data = await res.json();
+    if (currentJob?.id !== jobId) return;
     proofreadResult = data;
     renderProofreadResult(data);
-  } catch (err) { /* ignore */ }
+  } catch {
+    if (currentJob?.id === jobId) clearProofreadPanel('未能读取已有校对记录。');
+  }
 }
 
 function clearAlignmentPanel(message) {
@@ -4612,111 +4682,22 @@ function clearAlignmentPanel(message) {
   updateAlignmentSelection();
 }
 
-function openAlignmentModal() {
-  updateAlignmentAction();
+async function openAlignmentModal() {
+  if (!currentJob?.alignment?.result_available) return;
+  const jobId = currentJob.id;
+  closeTranslate();
+  clearAlignmentPanel('正在读取已有译文校对记录…');
   alignmentModal.classList.remove('is-hidden');
-  if (!currentJob) return;
-  const info = currentJob.alignment || {};
-  if (info.result_available) {
-    loadAlignmentResult();
-  } else {
-    clearAlignmentPanel('还没有译文校对结果，点击"开始校对译文"将源稿与译文逐段对照。');
-  }
-}
-
-async function loadAlignmentResult() {
-  if (!currentJob) return;
   try {
-    const res = await fetch(apiUrl(`api/jobs/${currentJob.id}/alignment`));
-    if (!res.ok) {
-      clearAlignmentPanel('还没有译文校对结果，点击"开始校对译文"将源稿与译文逐段对照。');
-      return;
-    }
-    alignmentResult = await res.json();
-    renderAlignmentIssues(alignmentResult);
-  } catch (err) { /* ignore */ }
-}
-
-function stopProofreadPolling() {
-  if (proofreadPollTimer) {
-    clearInterval(proofreadPollTimer);
-    proofreadPollTimer = null;
-  }
-}
-
-function stopAlignmentPolling() {
-  if (alignmentPollTimer) {
-    clearInterval(alignmentPollTimer);
-    alignmentPollTimer = null;
-  }
-}
-
-function startProofreadPolling() {
-  stopProofreadPolling();
-  if (!currentJob) return;
-  proofreadPollTimer = setInterval(async () => {
-    if (!currentJob || currentJob.status !== 'proofreading') {
-      stopProofreadPolling();
-      return;
-    }
-    try {
-      const res = await fetch(apiUrl(`api/jobs/${currentJob.id}`));
-      if (!res.ok) return;
-      const job = await res.json();
-      const proof = job.proofread || {};
-      const percent = Number(proof.percent || 0);
-      proofreadProgressMetaEl.classList.remove('is-hidden');
-      proofreadProgressEl.classList.remove('is-hidden');
-      proofreadProgressTextEl.textContent = `${Math.round(percent)}%`;
-      proofreadProgressBarEl.style.width = `${Math.max(2, Math.min(100, percent))}%`;
-      if (job.status !== 'proofreading') {
-        stopProofreadPolling();
-        proofreadProgressTextEl.textContent = '100%';
-        proofreadProgressBarEl.style.width = '100%';
-      }
-    } catch (err) { /* ignore */ }
-  }, 2000);
-}
-
-async function runProofread() {
-  if (!currentJob) return;
-  const active = activeLlmProfile();
-  if (!active) {
-    proofreadStatusEl.textContent = '未配置 AI 服务。请到 设置 → AI 服务 添加并激活一个 API 配置。';
-    return;
-  }
-  const saved = await saveSegments();
-  if (!saved) return;
-  proofreadRunBtn.disabled = true;
-  proofreadStatusEl.textContent = '校对中...（源稿错字修正 + 术语分析）';
-  proofreadProgressMetaEl.classList.remove('is-hidden');
-  proofreadProgressEl.classList.remove('is-hidden');
-  proofreadProgressTextEl.textContent = '0%';
-  proofreadProgressBarEl.style.width = '2%';
-  currentJob = { ...currentJob, status: 'proofreading' };
-  jobs = jobs.map((job) => job.id === currentJob.id ? currentJob : job);
-  renderCurrentJob(currentJob, { skipSegments: true });
-  proofreadModal.classList.remove('is-hidden');
-  ensurePolling();
-  startProofreadPolling();
-  try {
-    const res = await fetch(apiUrl(`api/jobs/${currentJob.id}/proofread`), { method: 'POST' });
+    const res = await fetch(apiUrl(`api/jobs/${jobId}/alignment`));
+    if (!res.ok) throw new Error('读取失败');
     const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || '校对失败');
-    stopProofreadPolling();
-    proofreadProgressTextEl.textContent = '100%';
-    proofreadProgressBarEl.style.width = '100%';
-    proofreadResult = data;
-    renderProofreadResult(data);
-    await refreshJobs({ keepSelection: true, skipSegments: true });
-    proofreadModal.classList.remove('is-hidden');
-    const proofCount = (data.suggestions || []).length + (data.term_corrections || []).length;
-    setTaskNotice(`源稿校对完成：发现 ${proofCount} 处可处理项，点击“校对原稿”查看详情。`, '');
-  } catch (err) {
-    stopProofreadPolling();
-    proofreadStatusEl.textContent = '校对失败：' + (err.message || err);
-  } finally {
-    updateProofreadAction();
+    if (currentJob?.id !== jobId) return;
+    alignmentResult = data;
+    alignmentStatusEl.textContent = '已读取此前保存的译文校对记录。';
+    renderAlignmentIssues(data);
+  } catch {
+    if (currentJob?.id === jobId) clearAlignmentPanel('未能读取已有译文校对记录。');
   }
 }
 
@@ -4958,9 +4939,6 @@ async function loadLlmProfiles() {
     const data = await res.json();
     llmProfiles = data || { active_id: null, profiles: [] };
     renderLlmProfiles();
-    updateTranslateAction();
-    updateProofreadAction();
-    updateAlignmentAction();
     updateClipActions();
   } catch (err) { /* ignore */ }
 }
@@ -4974,7 +4952,7 @@ function renderLlmProfiles() {
     llmServiceSummaryStateEl.classList.toggle('is-connected', !!active);
   }
   if (!profiles.length) {
-    llmProfileListEl.innerHTML = '<div class="ai-service-empty"><strong>还没有服务配置</strong><span>添加一个 OpenAI 兼容或 Ollama 服务，用于校对、翻译和精华切片。</span></div>';
+    llmProfileListEl.innerHTML = '<div class="ai-service-empty"><strong>还没有服务配置</strong><span>添加一个 OpenAI 兼容或 Ollama 服务，用于 AI 精选切片。</span></div>';
     return;
   }
   llmProfileListEl.innerHTML = profiles.map((p) => `
@@ -5071,9 +5049,6 @@ llmProfileListEl.addEventListener('click', async (event) => {
       if (!res.ok) throw new Error(data.detail || '切换失败');
       llmProfiles = data;
       renderLlmProfiles();
-      updateTranslateAction();
-      updateProofreadAction();
-      updateAlignmentAction();
       updateClipActions();
     } else if (action === 'test') {
       await testSavedLlmProfile(profileId, btn);
@@ -5087,9 +5062,6 @@ llmProfileListEl.addEventListener('click', async (event) => {
       if (!res.ok) throw new Error(data.detail || '删除失败');
       llmProfiles = data;
       renderLlmProfiles();
-      updateTranslateAction();
-      updateProofreadAction();
-      updateAlignmentAction();
       updateClipActions();
     }
   } catch (err) {
@@ -5177,158 +5149,16 @@ async function testSavedLlmProfile(profileId, button) {
   }
 }
 
-async function translateCurrentSubtitles() {
-  const engine = translateEngineSelect?.value || 'hy-mt';
-  const active = activeLlmProfile();
-  if (!currentJob) {
-    translateStatusEl.textContent = '请先打开一个任务。';
-    return;
-  }
-  if (engine === 'hy-mt' && !localEngineReady('hy-mt')) {
-    translateStatusEl.textContent = localEngineReason('hy-mt');
-    return;
-  }
-  if (engine === 'local' && !translatorAvailable) {
-    translateStatusEl.textContent = '本地翻译模型未启动，请切换到 AI 服务，或用 start.bat 启动本地模型。';
-    return;
-  }
-  if (engine === 'ai' && !active) {
-    translateStatusEl.textContent = '还没有启用 AI 服务，请先打开顶部的 AI 服务页面添加并启用一个配置。';
-    return;
-  }
-  const saved = await saveSegments();
-  if (!saved) return;
-  translateZhBtn.disabled = true;
-  translateStatusEl.textContent = '翻译中...';
-  const total = collectSegments().length;
-  currentJob = {
-    ...currentJob,
-    status: 'translating',
-    progress: 0.95,
-    error: null,
-    translation: {
-      ...(currentJob.translation || {}),
-      in_progress: true,
-      done: 0,
-      total,
-      percent: 0
-    }
-  };
-  jobs = jobs.map((job) => job.id === currentJob.id ? currentJob : job);
-  renderCurrentJob(currentJob, { skipSegments: true });
-  ensurePolling();
-  try {
-    const res = await fetch(apiUrl(`api/jobs/${currentJob.id}/translate`), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        target_language: targetLanguageInput.value || '简体中文',
-        mode: translateModeSelect.value || 'bilingual',
-        engine,
-        ...(termEditors.get('translateProtectedTerms')?.loaded
-          ? { protected_terms: termEditors.get('translateProtectedTerms').terms } : {})
-      })
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || '翻译失败');
-    currentJob = {
-      ...currentJob,
-      translation: {
-        ...(currentJob.translation || {}),
-        validation_issue_count: data.validation_issue_count || 0,
-        validation_issues: data.validation_issues || [],
-        pretranslation_skip_count: data.pretranslation_skip_count || 0,
-        pretranslation_skips: data.pretranslation_skips || [],
-        engine: data.translation_engine || engine,
-        service: data.translation_service || null,
-        applied: true,
-        in_progress: false,
-        source_available: true,
-      }
-    };
-    renderSegments(data.segments || [], activeSegmentIndex >= 0 ? activeSegmentIndex : 0);
-    setEditorDirty(false);
-    translateStatusEl.textContent = translationDoneStatus(data);
-    renderTranslationReview(data);
-    await refreshJobs({ keepSelection: true, skipSegments: true });
-    setTaskNotice(translationDoneStatus(data), '');
-  } catch (err) {
-    translateStatusEl.textContent = '翻译失败：' + (err.message || err);
-  } finally {
-    updateTranslateAction();
-  }
-}
-
-function localEngineReady(engine) {
-  const entry = translatorRegistry[engine];
-  return !!(entry && entry.available);
-}
-
-function localEngineReason(engine) {
-  const entry = translatorRegistry[engine] || {};
-  if (entry.reason) return entry.reason;
-  if (engine === 'hy-mt') return '本地 HY-MT2 不可用；也可以切换到 AI 服务翻译。';
-  return '本地翻译模型未启动；也可以切换到 AI 服务翻译。';
-}
-
 function updateTranslateAction() {
   const busy = currentJob && RUNNING_STATES.has(currentJob.status);
-  const engine = translateEngineSelect?.value || 'hy-mt';
-  const active = activeLlmProfile();
-  const ready = engine === 'ai' ? !!active : (engine === 'hy-mt' ? localEngineReady('hy-mt') : translatorAvailable);
-  translateZhBtn.disabled = !ready || !currentJob || busy;
-  translateZhBtn.textContent = ready ? '开始翻译' : (engine === 'ai' ? '请先配置 AI' : '本地模型未启动');
-  openTranslateBtn.disabled = !currentJob;
-  const model = translatorInfo.model || 'Opus-MT';
-  if (engine === 'ai') {
-    translateModelStatusEl.textContent = active
-      ? `当前 AI 服务：${active.name || '未命名'} · ${active.model || '默认模型'}。翻译前会自动保留原字幕。`
-      : '尚未启用 AI 服务。请打开顶部的 AI 服务页面添加配置。';
-    if (translateAiHintEl) {
-      translateAiHintEl.textContent = active
-        ? `已连接 ${active.provider === 'ollama' ? 'Ollama' : 'OpenAI 兼容'} · ${active.model || '默认模型'}，可翻译成任意目标语言。`
-        : 'AI 翻译会使用首页当前启用的服务配置。';
-    }
-  } else if (engine === 'hy-mt') {
-    const hy = translatorRegistry['hy-mt'] || {};
-    const hyModel = hy.model || 'HY-MT2-1.8B';
-    const hyContext = Number.isInteger(hy.context_window)
-      ? (hy.context_window > 0 ? `参考前后各 ${hy.context_window} 段字幕。` : '逐段翻译，不带前后文。')
-      : '';
-    translateModelStatusEl.textContent = localEngineReady('hy-mt')
-      ? `本地 HY-MT2：${hyModel} · 仅支持英译中。${hyContext}首次翻译会自动启动本地服务（约 2 秒）。翻译前会自动保留英文底稿。`
-      : localEngineReason('hy-mt');
-    if (translateAiHintEl) {
-      translateAiHintEl.textContent = localEngineReady('hy-mt')
-        ? '本地引擎，不调用网络服务、不消耗 API 额度。'
-        : '需要把 llama.cpp 解压到 tools/llama-server/，并确认模型文件存在。';
-    }
-  } else {
-    translateModelStatusEl.textContent = translatorAvailable
-      ? `本地 Opus-MT：${model} · 仅支持英译中。翻译前会自动保留英文底稿。`
-      : '本地 Opus-MT 未启动；也可以切换到 AI 服务翻译。';
-    if (translateAiHintEl) translateAiHintEl.textContent = '本地引擎适合快速批量翻译，不会调用网络服务。';
-  }
-  if (translateAiHintEl) translateAiHintEl.classList.remove('is-hidden');
-  if (targetLanguageInput) targetLanguageInput.disabled = engine !== 'ai';
-  const translation = (currentJob && currentJob.translation) || {};
-  restoreTranslationBtn.disabled = !currentJob || !translation.source_available || busy;
+  openTranslateBtn.disabled = !currentJob || busy;
+  document.querySelector('#translateHistoryActions').classList.toggle(
+    'is-hidden', !currentJob?.alignment?.result_available && !currentJob?.translation?.source_available
+  );
+  restoreTranslationBtn.classList.toggle('is-hidden', !currentJob?.translation?.source_available);
+  restoreTranslationBtn.disabled = !currentJob?.translation?.source_available || busy;
   updateTranslateProgress(currentJob);
   renderTranslationReview(currentJob);
-}
-
-function translationDoneStatus(data) {
-  const count = Number(data.count || 0);
-  const issueCount = Number(data.validation_issue_count || 0);
-  const skipCount = Number(data.pretranslation_skip_count || 0);
-  const extras = [];
-  const service = data.translation_service;
-  if (data.translation_engine === 'ai' && service) extras.push(`AI · ${service.name || service.model || '当前服务'}`);
-  else if (data.translation_engine === 'hy-mt') extras.push('本地 HY-MT2');
-  else if (data.translation_engine === 'local') extras.push('本地 Opus-MT');
-  if (skipCount) extras.push(`自动跳过 ${skipCount} 条`);
-  if (issueCount) extras.push(`可疑 ${issueCount} 条`);
-  return '已翻译 ' + count + ' 条字幕' + (extras.length ? '，' + extras.join('，') : '') + '。';
 }
 
 async function restoreSourceSubtitles() {
@@ -5436,70 +5266,6 @@ function updateAlignmentSelection() {
   const total = boxes.length;
   alignmentSelectionMetaEl.textContent = count ? `已选 ${count} / ${total} 处修正` : '未选择任何修正';
   alignmentApplyBtn.disabled = !currentJob || count === 0;
-}
-
-async function runAlignmentCheck() {
-  if (!currentJob) return;
-  const active = activeLlmProfile();
-  if (!active) {
-    alignmentStatusEl.textContent = '未配置 AI 服务。请到 设置 → AI 服务 添加并激活一个 API 配置。';
-    return;
-  }
-  const translation = currentJob.translation || {};
-  if (!(translation.source_available || (translation.applied && !translation.in_progress))) {
-    alignmentStatusEl.textContent = '请先完成翻译，再校对译文。';
-    return;
-  }
-  const saved = await saveSegments();
-  if (!saved) return;
-  alignmentRunBtn.disabled = true;
-  alignmentStatusEl.textContent = '校对译文中...（源稿与译文逐段对照）';
-  alignmentProgressMetaEl.classList.remove('is-hidden');
-  alignmentProgressEl.classList.remove('is-hidden');
-  alignmentProgressTextEl.textContent = '0%';
-  alignmentProgressBarEl.style.width = '2%';
-  dismissedAlignmentItems = new Set();
-  currentJob = { ...currentJob, status: 'proofreading' };
-  jobs = jobs.map((job) => job.id === currentJob.id ? currentJob : job);
-  renderCurrentJob(currentJob, { skipSegments: true });
-  alignmentModal.classList.remove('is-hidden');
-  ensurePolling();
-  stopAlignmentPolling();
-  alignmentPollTimer = setInterval(async () => {
-    if (!currentJob || currentJob.status !== 'proofreading') {
-      stopAlignmentPolling();
-      return;
-    }
-    try {
-      const res = await fetch(apiUrl(`api/jobs/${currentJob.id}`));
-      if (!res.ok) return;
-      const job = await res.json();
-      const info = job.alignment || {};
-      const percent = Number(info.percent || 0);
-      alignmentProgressTextEl.textContent = `${Math.round(percent)}%`;
-      alignmentProgressBarEl.style.width = `${Math.max(2, Math.min(100, percent))}%`;
-      if (job.status !== 'proofreading') stopAlignmentPolling();
-    } catch (err) { /* ignore */ }
-  }, 2000);
-  try {
-    const res = await fetch(apiUrl(`api/jobs/${currentJob.id}/alignment`), { method: 'POST' });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || '译文校对失败');
-    stopAlignmentPolling();
-    alignmentProgressTextEl.textContent = '100%';
-    alignmentProgressBarEl.style.width = '100%';
-    alignmentResult = data;
-    renderAlignmentIssues(data);
-    const count = Number(data.issue_count || (data.issues || []).length);
-    alignmentStatusEl.textContent = count ? `校对完成：发现 ${count} 处疑似问题。` : '校对完成：没有发现需要修改的地方。';
-    await refreshJobs({ keepSelection: true, skipSegments: true });
-    alignmentModal.classList.remove('is-hidden');
-  } catch (err) {
-    stopAlignmentPolling();
-    alignmentStatusEl.textContent = '译文校对失败：' + (err.message || err);
-  } finally {
-    updateAlignmentAction();
-  }
 }
 
 async function applyAlignmentFixes(ids) {
@@ -5677,7 +5443,7 @@ function selectClipSource(source) {
 async function findClipCandidates(strategy = 'model') {
   if (!currentJob) return;
   if (strategy === 'model' && !activeLlmProfile()) {
-    clipStatusEl.textContent = 'AI 精选需要先在顶部的 AI 服务页面配置并启用一个服务；也可以先用规则粗筛。';
+    clipStatusEl.textContent = 'AI 精选需要先在切片 AI 服务页面配置并启用一个服务；也可以先用规则粗筛。';
     return;
   }
   const saved = await saveSegments();
@@ -6202,14 +5968,18 @@ function statusLabel(status) {
 }
 
 setupTermEditors(['uploadHotwords', 'hotwordsInput'], 'api/hotwords', '全局热词 · 用于后续 Whisper 转录，上传和链接任务共用。');
-setupTermEditors(['translateProtectedTerms'], 'api/protected-terms', '已保存的全局保护词 · 点击修改可添加、删除或清空。');
+setupTermEditors(['translateProtectedTerms'], 'api/protected-terms', '已保存的全局保护词 · 点击修改可添加、删除或清空。', updateAgentPrompts);
 refreshRuntime();
-refreshJobs();
+refreshJobs().then(() => {
+  const requested = new URLSearchParams(location.search).get('job');
+  if (requested && jobs.some(job => job.id === requested)) return selectJob(requested);
+});
 loadLlmProfiles();
 
 // 撤销/重做快捷键：Ctrl+Z 撤销，Ctrl+Y 或 Ctrl+Shift+Z 重做
 // 在 textarea/input 内不拦截，让浏览器原生文本撤销工作
 document.addEventListener('keydown', (e) => {
+  if (workbench.classList.contains('is-hidden')) return;
   const isMod = e.ctrlKey || e.metaKey;
   if (!isMod) return;
   const tag = e.target.tagName;

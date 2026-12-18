@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Iterable
 
 from .models import SubtitleSegment, SubtitleStyle
+from .postprocess import wrap_lines_to_weight
 
 SPEAKER_COLORS = [
     "&H00FFFFFF",
@@ -18,6 +19,21 @@ SPEAKER_COLORS = [
     "&H00FF8EDB",
     "&H00D8D8D8",
 ]
+
+# _ass_style_line 写死的 MarginL/R 之和；行宽预算的可用宽度 = 视频宽 - 该值。
+ASS_STYLE_MARGIN_LR = 96
+# ASCII 实际均宽略高于权重假设的 0.5em（大写/标点偏宽），预算再留 10% 余量。
+CHAR_WIDTH_SAFETY = 1.1
+
+
+def display_line_budget_weight(video_width: int, font_size: int) -> float:
+    """按视频宽度与字号推算单行显示宽度预算（权重单位：CJK=1, ASCII=0.5）。
+
+    WrapStyle 2 下渲染器不换行，预算必须保证每行折完不超出画面：
+    usable / (font_size * safety) ≈ 一行能容纳的"汉字个数"。
+    """
+    usable = max(80, int(video_width) - ASS_STYLE_MARGIN_LR)
+    return max(3.0, usable / (max(8, int(font_size)) * CHAR_WIDTH_SAFETY))
 
 
 def export_json(segments: Iterable[SubtitleSegment], *, indent: int = 2) -> str:
@@ -66,7 +82,9 @@ def export_ass(
 
     dialogue_lines = [
         _ass_dialogue_line(start, end, style_name, text)
-        for start, end, style_name, text in _ass_dialogue_events(segments, style)
+        for start, end, style_name, text in _ass_dialogue_events(
+            segments, style, line_budget=display_line_budget_weight(video_width, font_size)
+        )
     ]
 
     return "\n".join(
@@ -243,6 +261,8 @@ def _ass_dialogue_line(start: float, end: float, style_name: str, text: str) -> 
 def _ass_dialogue_events(
     segments: list[SubtitleSegment],
     style: SubtitleStyle,
+    *,
+    line_budget: float | None = None,
 ) -> list[tuple[float, float, str, str]]:
     ordered = sorted(
         [segment for segment in segments if segment.text and segment.end > segment.start],
@@ -261,10 +281,15 @@ def _ass_dialogue_events(
         if not active:
             continue
         style_name = _event_style_name(active, style, speakers)
-        text = r"\N".join(
-            _ass_escape(_display_text(segment, show_speaker=style.show_speaker, speaker_names=style.speaker_names))
+        texts = [
+            _display_text(segment, show_speaker=style.show_speaker, speaker_names=style.speaker_names)
             for segment in active
-        )
+        ]
+        if line_budget is not None:
+            # 竖屏等窄画面下转录的默认行宽会超屏；按实际预算重折每一行
+            # （双语段"译文\n源文"结构按行独立折，保持两栏不混）。
+            texts = [wrap_lines_to_weight(text, line_budget) for text in texts]
+        text = r"\N".join(_ass_escape(part) for part in texts)
         if events and events[-1][1] == start and events[-1][2] == style_name and events[-1][3] == text:
             events[-1] = (events[-1][0], end, style_name, text)
         else:

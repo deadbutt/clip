@@ -4,12 +4,12 @@ import json
 import logging
 import re
 from contextlib import asynccontextmanager
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from moss_transcribe_diarize.defaults import DEFAULT_PROMPT
 
+from . import works
 from .bilibili_publish import BilibiliPublishService
 from .events import EventHub
 from .ffmpeg import detect_ffmpeg
@@ -45,8 +45,6 @@ def _as_bool(value: Any) -> bool:
     return str(value or "").strip().lower() in ("1", "true", "on", "yes")
 
 
-_LOCAL_ENGINE_LABELS = {"hy-mt": "本地 HY-MT2", "local": "本地 OPUS-MT"}
-
 # 浏览器播放/切页时会强行掐断 <video> 的连接, Windows 的 ProactorEventLoop 在
 # _call_connection_lost 里对已关闭的 socket 调 shutdown() 就会抛这个错。它不代表
 # 服务端有问题, 但默认处理器会打一整段 traceback, 把真正的日志淹掉。
@@ -76,13 +74,6 @@ def _quiet_connection_reset_noise() -> None:
     loop.set_exception_handler(_handler)
 
 
-def _local_unavailable_message(engine: str) -> str:
-    label = _LOCAL_ENGINE_LABELS.get(engine, "本地翻译模型")
-    if engine == "hy-mt":
-        return f"{label} 未配置：请把 llama.cpp 解压到 tools/llama-server/，并确认 models/Hy-MT2-1.8B-Q4_K_M.gguf 存在。"
-    return f"{label} 未配置，请选择其它翻译引擎，或用 start.bat 启动本地翻译模型。"
-
-
 def create_app(
     *,
     model_path: str | Path,
@@ -101,15 +92,7 @@ def create_app(
     translator_api_key: str | None = None,
     translator_timeout: float | None = None,
     translator_provider: str = "openai",
-    translator_tokenizer_dir: str | Path | None = "models/opus-mt-en-zh",
-    translator_device: str = "auto",
-    translator_compute_type: str = "auto",
     translator_protected_terms: tuple[str, ...] = (),
-    translator_hy_model: str | None = None,
-    translator_hy_server_dir: str | Path | None = None,
-    translator_hy_server_exe: str | None = None,
-    translator_hy_port: int = 8090,
-    translator_hy_context_window: int = 2,
     speaker_count: int | None = None,
     diarization_backend: str = "none",
     hf_token: str | None = None,
@@ -133,19 +116,10 @@ def create_app(
         try:
             yield
         finally:
-            await asyncio.to_thread(live_preview.close)
-            await asyncio.to_thread(live_subtitles.close)
             await asyncio.to_thread(live_streams.shutdown)
             bilibili_publish.shutdown(timeout=5.0)
             subscriptions.stop()
             manager.shutdown(wait=True, timeout=5.0)
-            for candidate in (app.state.translator, *(app.state.translators or {}).values()):
-                closer = getattr(candidate, "close", None)
-                if callable(closer):
-                    try:
-                        closer()
-                    except Exception:  # noqa: BLE001 - 退出清理尽力而为
-                        logger.warning("关闭本地翻译服务失败", exc_info=True)
 
     app = FastAPI(title="蝶殇工作台", lifespan=_lifespan)
 
@@ -167,14 +141,6 @@ def create_app(
     app.state.manager = manager
     live_streams = LiveStreamManager(Path(runs_dir).parent / "videos")
     app.state.live_streams = live_streams
-    from .live_subtitles import LiveSubtitleService
-
-    live_subtitles = LiveSubtitleService(runner, Path(runs_dir).parent / "videos" / "live" / "subtitles")
-    app.state.live_subtitles = live_subtitles
-    from .live_preview import LivePreviewService
-
-    live_preview = LivePreviewService(Path(runs_dir).parent / "cache" / "live-preview")
-    app.state.live_preview = live_preview
     from .live_api import register_live_routes
 
     register_live_routes(app, live_streams, manager)
@@ -189,59 +155,28 @@ def create_app(
 
     app.state.llm_store = LlmProfileStore(Path(runs_dir).parent / "config")
     translator = None
-    translator_url = translator_base_url
-    if translator_provider == "opus-mt":
-        from .local_mt_translator import LocalMtTranslator
-
-        translator = LocalMtTranslator(
-            model_dir=translator_model or "models/opus-mt-en-zh-ct2-int8",
-            tokenizer_dir=translator_tokenizer_dir,
-            device=translator_device,
-            compute_type=translator_compute_type,
-        )
-    elif translator_url:
+    if translator_base_url:
         from .text_translator import PROTECTED_TERMS, TextTranslator
 
         translator = TextTranslator(
-            base_url=translator_url,
+            base_url=translator_base_url,
             model=translator_model or "local",
             api_key=translator_api_key or "EMPTY",
             timeout=translator_timeout if translator_timeout is not None else 600.0,
             provider=translator_provider,
             protected_terms=translator_protected_terms or tuple(PROTECTED_TERMS),
         )
-    app.state.translator = translator
-
-    # 本地引擎注册表: "local" 沿用启动时配置的那个, "hy-mt" 按需拉起 llama-server。
-    # 分开保存是为了让 HY-MT2 的可用性与 start.bat 是否检测到 OPUS 模型无关。
-    from .hy_mt_translator import HyMtTranslator
-
-    hy_translator = HyMtTranslator(
-        model_path=translator_hy_model or "models/Hy-MT2-1.8B-Q4_K_M.gguf",
-        server_dir=translator_hy_server_dir,
-        server_exe=translator_hy_server_exe,
-        port=translator_hy_port,
-        context_window=translator_hy_context_window,
-    )
-    app.state.translators = {"local": translator, "hy-mt": hy_translator}
-
-    def _local_translator(engine: str):
-        """按 engine 取本地翻译器; 未知 engine 回退到启动时配置的那个。"""
-        candidates = app.state.translators or {}
-        if engine in candidates:
-            selected = candidates[engine]
-            if selected is None:
-                raise RuntimeError(_local_unavailable_message(engine))
-            return selected
-        if translator is None:
-            raise RuntimeError(_local_unavailable_message(engine))
-        return translator
 
     def _active_ai_translator(protected_terms: tuple[str, ...]):
         """按请求读取当前激活的 profile，避免服务重启后配置变更不生效。"""
         from .text_translator import TextTranslator
 
         profile = app.state.llm_store.get_active()
+        if profile is None and translator is not None:
+            from dataclasses import replace
+
+            service = {"name": "启动配置", "provider": translator.provider, "model": translator.model}
+            return replace(translator, protected_terms=protected_terms), service
         if profile is None:
             raise RuntimeError("未配置 AI 翻译服务。请先打开顶部的 AI 服务页面添加并启用一个配置。")
         base_url = str(profile.get("base_url") or "").strip()
@@ -334,10 +269,6 @@ def create_app(
                 "pyannote_model": manager.pyannote_model,
             },
             "translator": translator.runtime_info() if translator is not None else {"available": False},
-            "translators": {
-                key: (value.runtime_info() if value is not None else {"available": False})
-                for key, value in (app.state.translators or {}).items()
-            },
         }
 
     @app.get("/api/jobs")
@@ -345,7 +276,7 @@ def create_app(
         current_jobs = manager.list_jobs()
         queue_info = manager.queue_info()
         version_source = "|".join(
-            f"{job.id}:{job.status}:{job.progress:.6f}:{job.updated_at:.6f}"
+            f"{job.id}:{job.status}:{job.progress:.6f}:{job.updated_at:.6f}:{job.agent_preview_version or ''}"
             for job in current_jobs
         ) + "|queue=" + json.dumps(queue_info, sort_keys=True, ensure_ascii=False)
         etag = '"' + hashlib.sha1(version_source.encode("utf-8")).hexdigest() + '"'
@@ -695,8 +626,9 @@ def create_app(
                 raise ValueError("封面图片不能超过 8 MB")
             if not raw:
                 raise ValueError("封面图片为空")
-            from PIL import Image
             import io
+
+            from PIL import Image
             try:
                 with Image.open(io.BytesIO(raw)) as source:
                     source.verify()
@@ -731,8 +663,9 @@ def create_app(
             raw = await cover.read(8 * 1024 * 1024 + 1)
             if len(raw) > 8 * 1024 * 1024 or not raw:
                 raise ValueError("封面图片不能为空且不能超过 8 MB")
-            from PIL import Image
             import io
+
+            from PIL import Image
             with Image.open(io.BytesIO(raw)) as source:
                 source.verify()
             with Image.open(io.BytesIO(raw)) as source:
@@ -778,6 +711,27 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:
             raise _fail(exc) from exc
+
+    @app.get("/api/works/{work_id}/publish")
+    def get_work_publish(work_id: str):
+        try:
+            return bilibili_publish.works.publish_draft(work_id)
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail="没有找到这部作品") from exc
+
+    @app.post("/api/works/{work_id}/publish/submit")
+    async def submit_work_publish(work_id: str, request: Request):
+        try:
+            payload = await request.json()
+            if not isinstance(payload, dict):
+                raise ValueError("需要 B 站投稿设置对象")
+            return await asyncio.to_thread(bilibili_publish.submit_work, work_id, payload)
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail="未找到作品、烧录成片或封面") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/api/jobs/{job_id}/publish/submit")
     async def submit_publish_draft(job_id: str, request: Request):
@@ -901,6 +855,49 @@ def create_app(
             raise HTTPException(status_code=404, detail="Media file is missing.") from exc
         return FileResponse(path, filename=path.name)
 
+    @app.get("/api/works")
+    def list_finished_works():
+        return {"works": works.list_works(manager.runs_dir.parent / "works")}
+
+    @app.get("/api/works/{work_id}/{asset}")
+    def finished_work_asset(work_id: str, asset: str):
+        try:
+            directory = works.work_dir(manager.runs_dir.parent / "works", work_id)
+            headers = {"Cache-Control": "no-store"}
+            if asset == "preview.json":
+                return JSONResponse(works.work_info(directory, with_rows=True), headers=headers)
+            path = works.work_asset(directory, asset)
+        except (FileNotFoundError, ValueError, KeyError, TypeError) as exc:
+            raise HTTPException(status_code=404, detail="成片库中没有此文件") from exc
+        return FileResponse(path, headers=headers,
+                            filename=path.name if asset in {"srt", "reviewed.ass", "reviewed.json"} else None)
+
+    @app.get("/api/jobs/{job_id}/review/{asset}")
+    def review_asset(job_id: str, asset: str):
+        try:
+            directory = works.work_dir(manager.runs_dir.parent / "works", job_id)
+            if (directory / "preview.json").is_file():
+                return finished_work_asset(job_id, asset)
+            root = Path(manager.get_job(job_id).job_dir) / "agent"
+            index = root / "preview.json"
+            if asset not in {"preview.json", "output.mp4", "srt", "reviewed.ass"} or not index.is_file():
+                raise FileNotFoundError
+            if asset in {"output.mp4", "srt"}:
+                manifest = json.loads(index.read_text(encoding="utf-8"))
+                if asset == "output.mp4" and not manifest["burned"]:
+                    raise FileNotFoundError
+                if asset == "srt":
+                    asset = manifest["srt"]
+                    if asset not in {"bilingual.srt", "english.srt", "source.srt"}:
+                        raise FileNotFoundError
+            path = root / asset
+            if not path.is_file():
+                raise FileNotFoundError
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail="任务尚无此校订结果") from exc
+        return FileResponse(path, headers={"Cache-Control": "no-store"},
+                            filename=asset if asset.endswith((".ass", ".srt")) else None)
+
     @app.get("/api/jobs/{job_id}/thumbnail")
     def thumbnail(job_id: str):
         try:
@@ -977,7 +974,8 @@ def create_app(
         if version is None:
             return {"segments": segments}
         etag = f'"seg-{version[0]}-{version[1]}"'
-        headers = {"ETag": etag, "Cache-Control": "no-store"}
+        headers = {"ETag": etag, "Cache-Control": "no-store",
+                   "X-Agent-Preview": manager.get_job(job_id).agent_preview_version or ""}
         if request.headers.get("if-none-match") == etag:
             return Response(status_code=304, headers=headers)
         return JSONResponse({"segments": segments}, headers=headers)
@@ -1074,21 +1072,11 @@ def create_app(
                 _parse_protected_terms(payload["protected_terms"])
                 if "protected_terms" in payload else tuple(get_protected_terms()["terms"])
             )
-            engine = str(payload.get("engine") or "local").strip().lower()
-            profile = None
-            if engine in {"ai", "llm", "profile"}:
-                request_translator, profile = _active_ai_translator(protected_terms)
-            elif engine in {"local", "opus-mt", "opus_mt"}:
-                request_translator = _local_translator("local")
-                if "protected_terms" in payload and hasattr(request_translator, "protected_terms"):
-                    try:
-                        request_translator = replace(request_translator, protected_terms=protected_terms)
-                    except TypeError:
-                        pass
-            elif engine in {"hy-mt", "hy_mt", "hymt"}:
-                request_translator = _local_translator("hy-mt")
-            else:
-                raise ValueError("engine must be 'local', 'hy-mt' or 'ai'.")
+            engine = str(payload.get("engine") or "ai").strip().lower()
+            if engine not in {"ai", "llm", "profile"}:
+                raise ValueError("engine must be 'ai'.")
+            request_translator, profile = _active_ai_translator(protected_terms)
+            service = {key: profile.get(key) for key in ("name", "provider", "model")}
             batch_size = payload.get("batch_size")
             batch_size = None if batch_size in ("", None) else max(1, int(batch_size))
             result = await asyncio.to_thread(
@@ -1098,25 +1086,11 @@ def create_app(
                 target_language=str(payload.get("target_language") or "简体中文"),
                 mode=str(payload.get("mode") or "bilingual"),
                 batch_size=batch_size,
-                engine=engine,
-                protected_terms=protected_terms if engine in {"hy-mt", "hy_mt", "hymt"} else None,
-                service=(
-                    {
-                        "name": str(profile.get("name") or "AI 服务"),
-                        "provider": str(profile.get("provider") or "openai"),
-                        "model": str(profile.get("model") or ""),
-                    }
-                    if profile is not None
-                    else None
-                ),
+                engine="ai",
+                service=service,
             )
-            result["translation_engine"] = engine
-            if profile is not None:
-                result["translation_service"] = {
-                    "name": str(profile.get("name") or "AI 服务"),
-                    "provider": str(profile.get("provider") or "openai"),
-                    "model": str(profile.get("model") or ""),
-                }
+            result["translation_engine"] = "ai"
+            result["translation_service"] = service
             return result
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc

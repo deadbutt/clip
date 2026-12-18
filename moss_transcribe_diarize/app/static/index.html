@@ -18,13 +18,14 @@
     <nav>
       <button class="shell-nav active" data-shell-page="home" type="button"><span aria-hidden="true">⌂</span> 首页</button>
       <button class="shell-nav" data-shell-page="tasks" type="button"><span aria-hidden="true">▤</span> 任务中心 <span id="navJobCount" class="nav-count">0</span></button>
+      <a id="openWorks" class="shell-nav" href="?view=works"><span aria-hidden="true">▶</span> 成片库</a>
       <button id="openSubscriptions" class="shell-nav" type="button"><span aria-hidden="true">◉</span> 关注更新 <span id="subscriptionBadge" class="subscription-badge is-hidden">0</span></button>
       <button id="openLive" class="shell-nav" type="button"><span aria-hidden="true">◌</span> 直播工作台</button>
-      <button id="openAiSettings" class="shell-nav" type="button"><span aria-hidden="true">◇</span> AI 服务</button>
+      <button id="openAiSettings" class="shell-nav" type="button"><span aria-hidden="true">◇</span> 切片 AI 服务</button>
     </nav>
     <div class="sidebar-footer"><span class="nav-caption">本地工作环境</span><span id="runtime" class="pill">检测中</span><p>素材与项目保存在本机</p></div>
   </aside>
-  <header class="app-topbar"><div><span class="topbar-space">工作空间</span><span class="topbar-divider">/</span><strong id="shellPageTitle">首页</strong></div><span class="topbar-note">导入 · 转写 · 校对 · 交付</span><div class="editor-shell-actions"><button id="editorSubscriptions" class="ghost small" type="button">关注更新</button><button id="editorAiSettings" class="ghost small" type="button">AI 服务</button></div></header>
+  <header class="app-topbar"><div><span class="topbar-space">工作空间</span><span class="topbar-divider">/</span><strong id="shellPageTitle">首页</strong></div><span class="topbar-note">导入 · 转写 · 校对 · 交付</span><div class="editor-shell-actions"><button id="editorSubscriptions" class="ghost small" type="button">关注更新</button><button id="editorAiSettings" class="ghost small" type="button">切片 AI 服务</button></div></header>
   <main>
     <section class="content">
       <section id="importView" class="view task-view" data-shell-mode="home">
@@ -178,10 +179,27 @@
           </div>
         </div>
       </section>
+      <section id="worksView" class="view task-view is-hidden" aria-labelledby="worksTitle">
+        <div class="task-view-inner">
+          <div class="hub-heading">
+            <div><a id="worksBack" class="is-hidden" href="?view=works">← 全部作品</a><h2 id="worksTitle">成片库</h2><p id="worksSummary">播放校订后的视频，下载成片和字幕。删除转录任务不会删除这里的作品。</p></div>
+          </div>
+          <div id="worksMessage" class="meta" role="status" aria-live="polite"></div>
+          <div id="worksList" aria-label="全部作品"></div>
+          <div id="workDetail" class="is-hidden">
+            <div class="work-player-panel">
+              <video id="reviewPlayer" controls playsinline preload="metadata" aria-label="校订视频"></video>
+              <div class="work-downloads"><a id="reviewMp4" download>下载成片 MP4</a><a id="reviewSrt" download>校订 SRT</a><a id="reviewAss" download>校订 ASS</a></div>
+              <details id="workPublish" class="is-hidden"><summary>投稿资料</summary><dl id="workPublishInfo"></dl><a id="workBvid" class="is-hidden" target="_blank" rel="noopener noreferrer">查看 B 站稿件 ↗</a></details>
+            </div>
+            <div class="work-transcript"><h3>校订台词</h3><div id="reviewRows" aria-label="点台词跳转到视频位置"></div></div>
+          </div>
+        </div>
+      </section>
       <section id="liveView" class="view live-view is-hidden">
         <div class="live-page">
-          <div class="live-page-head"><div><span class="signal-eyebrow">LIVE DESK / STREAM</span><h2 class="view-title">直播工作台</h2><p class="meta">观看、实时翻译和录制彼此独立；录制完成后再进入 Whisper 高质量转录。</p></div><button id="liveRefresh" class="ghost small" type="button">刷新状态</button></div>
-          <div class="panel live-add-panel"><div class="live-add-row"><input id="liveUrl" type="url" placeholder="粘贴 B 站、Twitch、斗鱼、虎牙、抖音、YouTube Live 等直播链接" /><select id="liveQuality"><option value="best">最高画质</option><option value="720p">720p</option><option value="480p">480p</option><option value="worst">最低画质</option></select><button id="liveAdd" class="primary" type="button">添加直播间</button></div><div id="livePlatforms" class="meta live-platforms"></div><div id="liveMessage" class="meta" role="status"></div><p class="meta live-add-help">视频画面在平台原直播页观看；本工作台显示实时原文和中文翻译，录制则由本项目单独保存。</p></div>
+          <div class="live-page-head"><div><h2 class="view-title">直播工作台</h2><p class="meta">录制结束后，点击「转录录制视频」创建 Whisper 任务。</p></div><button id="liveRefresh" class="ghost small" type="button">刷新状态</button></div>
+          <div class="panel live-add-panel"><div class="live-add-row"><input id="liveUrl" type="url" placeholder="粘贴 B 站、Twitch、斗鱼、虎牙、抖音、YouTube Live 等直播链接" /><select id="liveQuality"><option value="best">最高画质</option><option value="720p">720p</option><option value="480p">480p</option><option value="worst">最低画质</option></select><button id="liveAdd" class="primary" type="button">添加直播间</button></div><div id="livePlatforms" class="meta live-platforms"></div><div id="liveMessage" class="meta" role="status"></div></div>
           <div id="liveSessions" class="live-sessions"></div>
         </div>
       </section>
@@ -237,15 +255,15 @@
           <div class="ai-settings-page-head">
             <div>
               <span class="signal-eyebrow">SERVICE CONTROL / AI</span>
-              <h2 class="view-title">AI 服务</h2>
-              <p class="meta">管理用于校对、翻译、译文审查和精华切片的模型服务。</p>
+              <h2 class="view-title">切片 AI 服务</h2>
+              <p class="meta">选择精华切片使用的模型服务。</p>
             </div>
             <button id="backFromAiSettings" class="ghost" type="button">← 返回任务</button>
           </div>
           <div class="ai-settings-layout">
             <div class="ai-settings-main">
               <div class="ai-saved-services-head ai-saved-services-head-top">
-                <div><strong>已保存的服务</strong><span>点击“设为当前”决定 AI 功能使用哪一项</span></div>
+                <div><strong>已保存的服务</strong><span>点击“设为当前”选择切片使用的服务</span></div>
                 <div class="ai-saved-services-actions">
                   <span id="llmServiceSummaryState" class="ai-service-summary-state">未配置</span>
                   <button id="llmProfileAdd" class="primary small" type="button"><span aria-hidden="true">+</span> 新增服务</button>
@@ -346,15 +364,15 @@
           <button id="syncSubtitles" class="ghost" type="button">Sync SRT</button>
           <span id="saveStatus" class="save-status saved">已保存</span>
           <button id="save" class="primary is-hidden">保存修改</button>
-          <button id="openProofread" class="ghost" type="button">校对原稿</button>
-          <button id="openAlignment" class="ghost" type="button">校对译文</button>
-          <button id="openTranslate" class="ghost" type="button">翻译</button>
+          <button id="openProofread" class="ghost" type="button">Agent 校对</button>
+          <button id="openTranslate" class="ghost" type="button">Agent 翻译</button>
           <button id="openClips" class="ghost" type="button">精华切片</button>
           <button id="openPublish" class="ghost" type="button">发布到 B 站</button>
           <button id="render" class="warn" disabled>检测 FFmpeg...</button>
           <button id="openSettings" class="ghost icon-btn" type="button" title="设置" aria-label="设置">⚙</button>
         </div>
-        <div class="editor-grid">
+        <div class="actions"><span class="meta">原片与转录编辑器</span><a id="openJobWork" class="is-hidden">在成片库查看校订版 ↗</a></div>
+        <div id="sourceEditor" class="editor-grid">
           <div class="preview-column">
             <div class="video-shell">
               <div id="videoStage" class="video-stage">
@@ -426,48 +444,49 @@
         <div id="proofreadModal" class="settings-modal is-hidden">
           <div class="settings-modal-card wide">
             <div class="settings-modal-head">
-              <strong>校对原稿</strong>
+              <strong>Agent 校对原稿</strong>
               <button id="closeProofread" class="ghost small" type="button" aria-label="关闭">✕</button>
             </div>
             <div class="settings-modal-body">
-              <div id="proofreadModelStatus" class="meta model-state"></div>
-              <div id="proofreadProgressMeta" class="render-progress-meta is-hidden" style="margin-top:10px"><span>校对进度</span><strong id="proofreadProgressText">0%</strong></div>
-              <div id="proofreadProgress" class="progress is-hidden"><div id="proofreadProgressBar" class="bar"></div></div>
-              <div class="actions" style="margin-top:12px">
-                <button id="proofreadRun" class="primary small" type="button">开始校对</button>
-                <button id="proofreadApply" class="warn small" type="button" disabled>应用选中修改</button>
-                <span id="proofreadSelectionMeta" class="meta"></span>
+              <label for="proofreadPrompt">在 Codex 或 DSH 中打开本项目，把下面的请求粘贴到对话里。</label>
+              <textarea id="proofreadPrompt" class="agent-prompt" rows="6" readonly></textarea>
+              <div class="actions">
+                <button class="primary small" type="button" data-agent-copy="proofreadPrompt">复制校对请求</button>
+                <span class="meta" role="status"></span>
               </div>
-              <div id="proofreadStatus" class="export-status"></div>
-              <div id="proofreadTermSection" class="proofread-section is-hidden">
-                <div class="proofread-section-head">
-                  <label class="proofread-check"><input type="checkbox" id="proofreadTermsAll" checked /> <strong>术语修正</strong></label>
-                  <span id="proofreadTermsMeta" class="meta"></span>
+              <section id="proofreadHistory" class="is-hidden" aria-label="此前的校对记录">
+                <h4>此前的校对记录</h4>
+                <div class="actions" style="margin-top:12px">
+                  <button id="proofreadApply" class="warn small" type="button" disabled>应用选中修改</button>
+                  <span id="proofreadSelectionMeta" class="meta"></span>
                 </div>
-                <div id="proofreadTermsList" class="proofread-list"></div>
-              </div>
-              <div id="proofreadTypoSection" class="proofread-section is-hidden">
-                <div class="proofread-section-head">
-                  <label class="proofread-check"><input type="checkbox" id="proofreadTyposAll" checked /> <strong>错字 / 标点修正</strong></label>
-                  <span id="proofreadTyposMeta" class="meta"></span>
+                <div id="proofreadStatus" class="export-status"></div>
+                <div id="proofreadTermSection" class="proofread-section is-hidden">
+                  <div class="proofread-section-head">
+                    <label class="proofread-check"><input type="checkbox" id="proofreadTermsAll" checked /> <strong>术语修正</strong></label>
+                    <span id="proofreadTermsMeta" class="meta"></span>
+                  </div>
+                  <div id="proofreadTermsList" class="proofread-list"></div>
                 </div>
-                <div id="proofreadTyposList" class="proofread-list"></div>
-              </div>
+                <div id="proofreadTypoSection" class="proofread-section is-hidden">
+                  <div class="proofread-section-head">
+                    <label class="proofread-check"><input type="checkbox" id="proofreadTyposAll" checked /> <strong>错字 / 标点修正</strong></label>
+                    <span id="proofreadTyposMeta" class="meta"></span>
+                  </div>
+                  <div id="proofreadTyposList" class="proofread-list"></div>
+                </div>
+              </section>
             </div>
           </div>
         </div>
         <div id="alignmentModal" class="settings-modal is-hidden">
           <div class="settings-modal-card wide">
             <div class="settings-modal-head">
-              <strong>校对译文</strong>
+              <strong>此前的译文校对记录</strong>
               <button id="closeAlignment" class="ghost small" type="button" aria-label="关闭">✕</button>
             </div>
             <div class="settings-modal-body">
-              <div id="alignmentModelStatus" class="meta model-state"></div>
-              <div id="alignmentProgressMeta" class="render-progress-meta is-hidden" style="margin-top:10px"><span>译文校对进度</span><strong id="alignmentProgressText">0%</strong></div>
-              <div id="alignmentProgress" class="progress is-hidden"><div id="alignmentProgressBar" class="bar"></div></div>
               <div class="actions" style="margin-top:12px">
-                <button id="alignmentRun" class="primary small" type="button">开始校对译文</button>
                 <button id="alignmentApply" class="warn small" type="button" disabled>一键应用选中修正</button>
                 <span id="alignmentSelectionMeta" class="meta"></span>
               </div>
@@ -485,45 +504,26 @@
         <div id="translateModal" class="settings-modal is-hidden">
           <div class="settings-modal-card">
             <div class="settings-modal-head">
-              <div>
-                <strong>翻译</strong>
-                <span class="modal-subtitle">把当前字幕翻译成目标语言</span>
-              </div>
+              <strong>Agent 翻译为简体中文</strong>
               <button id="closeTranslate" class="ghost small" type="button" aria-label="关闭">✕</button>
             </div>
             <div class="settings-modal-body">
-              <div id="translateModelStatus" class="meta model-state"></div>
-              <div class="translation-engine-field">
-                <div class="field-heading">
-                  <label for="translateEngine">翻译引擎</label>
-                  <span class="meta">可随时切换，不影响原字幕</span>
-                </div>
-                <select id="translateEngine">
-                  <option value="hy-mt" selected>本地 HY-MT2 · 推荐</option>
-                  <option value="local">本地 Opus-MT · 极速</option>
-                  <option value="ai">AI 服务 · 更自然、支持多语言</option>
-                </select>
-                <div id="translateAiHint" class="translation-ai-hint is-hidden"></div>
-              </div>
-              <div class="row">
-                <div>
-                  <label for="translateMode">字幕模式</label>
-                  <select id="translateMode"><option value="bilingual" selected>中英双语</option><option value="replace">只保留中文</option></select>
-                </div>
-                <div>
-                  <label for="targetLanguage">目标语言</label>
-                  <input id="targetLanguage" type="text" value="简体中文" />
-                </div>
+              <label for="translatePrompt">在 Codex 或 DSH 中打开本项目，把下面的请求粘贴到对话里。</label>
+              <textarea id="translatePrompt" class="agent-prompt" rows="7" readonly></textarea>
+              <label class="proofread-check"><input id="agentBurn" type="checkbox" checked /> 同时烧录双语成片</label>
+              <div class="actions">
+                <button class="primary small" type="button" data-agent-copy="translatePrompt">复制翻译请求</button>
+                <span class="meta" role="status"></span>
               </div>
               <div class="term-heading" style="margin-top:10px"><label for="translateProtectedTerms">Protected terms · 翻译保护词</label><button id="translateProtectedTermsEdit" type="button" class="small ghost" disabled>修改</button><button id="translateProtectedTermsCancel" type="button" class="small ghost is-hidden">取消</button></div>
               <textarea id="translateProtectedTerms" class="prompt-input term-input" rows="2" disabled placeholder="尚无保护词"></textarea>
               <div id="translateProtectedTermsStatus" class="meta term-status" role="status">正在读取保护词…</div>
-              <div class="meta term-status">HY-MT2 / AI 服务会参考保护词保留原文；OPUS-MT 不支持。多个词用逗号或换行分隔。</div>
+              <div class="meta term-status">已保存的词会加入翻译请求。</div>
               <div id="translateProgressMeta" class="render-progress-meta is-hidden" style="margin-top:10px"><span>翻译进度</span><strong id="translateProgressText">0%</strong></div>
               <div id="translateProgress" class="progress is-hidden"><div id="translateProgressBar" class="bar"></div></div>
-              <div class="actions" style="margin-top:12px">
-                <button id="translateZh" class="primary small" type="button">开始翻译</button>
-                <button id="restoreTranslation" class="ghost small" type="button">恢复翻译前字幕</button>
+              <div id="translateHistoryActions" class="actions is-hidden">
+                <button id="openAlignment" class="ghost small is-hidden" type="button">查看已有译文校对记录</button>
+                <button id="restoreTranslation" class="ghost small is-hidden" type="button">恢复编辑器翻译前字幕</button>
               </div>
               <div id="translateStatus" class="export-status"></div>
               <div id="translationReview" class="translation-review is-hidden">
@@ -610,15 +610,15 @@
               <span id="publishTagsHint" class="meta">用空格、英文逗号或中文逗号分隔，最多 10 个，每个最多 20 字</span>
               <label for="publishCategory">投稿分区</label>
               <select id="publishCategory"><option value="">正在读取 B 站分区…</option></select>
-              <label for="publishCopyright">版权类型</label>
-              <select id="publishCopyright"><option value="original">原创</option><option value="repost">转载</option></select>
+              <label for="publishCopyright">创作声明</label>
+              <select id="publishCopyright"><option value="original">原创</option><option value="repost">转载</option><option value="personal_view">个人观点，仅供参考</option></select>
               <label for="publishSource" id="publishSourceLabel" class="is-hidden">转载来源</label>
               <input id="publishSource" class="is-hidden" type="text" maxlength="200" placeholder="填写原视频或作品来源" />
               <label for="publishVariant">投稿视频</label>
-              <select id="publishVariant"><option value="original">媒体库中的原视频</option><option value="processed" class="is-hidden">字幕处理后的成片</option><optgroup id="publishClipOptions" label="已导出切片"></optgroup></select>
+              <select id="publishVariant"><option value="original">任务原视频</option><option value="processed" class="is-hidden">字幕处理后的成片</option><optgroup id="publishClipOptions" label="已导出切片"></optgroup></select>
               <label for="publishDynamic">动态文案（可选）</label>
               <textarea id="publishDynamic" rows="2" maxlength="233" placeholder="发布时同步到动态，最多 233 字"></textarea>
-              <div class="publish-cover-row"><img id="publishCoverPreview" alt="投稿封面预览" /><div><span id="publishCoverStatus" class="meta">将使用媒体库视频封面</span><label class="small ghost publish-cover-picker" for="publishCoverInput">上传封面<input id="publishCoverInput" type="file" accept="image/jpeg,image/png,image/webp" /></label></div></div>
+              <div class="publish-cover-row"><img id="publishCoverPreview" alt="投稿封面预览" /><div><span id="publishCoverStatus" class="meta">将使用任务视频封面</span><label class="small ghost publish-cover-picker" for="publishCoverInput">上传封面<input id="publishCoverInput" type="file" accept="image/jpeg,image/png,image/webp" /></label></div></div>
               <div id="publishCoverCandidates" class="publish-cover-candidates"></div>
               <div id="publishStatus" class="meta" role="status"></div>
               <a id="publishResultLink" class="publish-result-link is-hidden" target="_blank" rel="noopener noreferrer">打开 B 站稿件</a>
@@ -744,6 +744,7 @@
 <script src="/static/app.js"></script>
 <script src="/static/subscriptions.js"></script>
 <script src="/static/shell.js"></script>
+<script src="/static/works.js"></script>
 <script src="/static/live.js"></script>
 </body>
 </html>

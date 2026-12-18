@@ -81,15 +81,14 @@ async function installApiFixture(page, options = {}) {
     if (path === '/api/runtime') {
       return json(200, {
         ffmpeg: { available: true },
-        translator: { available: true, model: 'fixture-opus' },
-        translators: {
-          local: { available: true, model: 'fixture-opus' },
-          'hy-mt': { available: true, model: 'fixture-hy' },
-        },
+        translator: { available: false },
         inference: {}, speaker_labeling: {}, model: {},
       });
     }
-    if (path === '/api/llm/profiles') return json(200, { profiles: [], active_id: null });
+    if (path === '/api/llm/profiles') return json(200, {
+      profiles: [{ id: 'fixture-ai', name: 'Fixture AI', model: 'fixture-model', provider: 'openai', base_url: 'https://example.test/v1' }],
+      active_id: 'fixture-ai',
+    });
     if (path === '/api/hotwords' || path === '/api/protected-terms') {
       const key = path === '/api/hotwords' ? 'hotwords' : 'protectedTerms';
       if (method === 'PUT') {

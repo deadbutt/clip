@@ -3,10 +3,24 @@
 基于 [MOSS-Transcribe-Diarize](https://github.com/OpenMOSS/MOSS-Transcribe-Diarize) 二次开发的**本地视频字幕工作台**：
 
 ```
-下载 → 转录 → 人声分离 → 说话人分离 → 字幕后处理 → 校对原稿 → 翻译 → 校对译文 → 编辑 → 烧录 / 切片
+下载或导入 → Whisper 转录与时间轴 → agent 对照原片校对 → agent 翻译 → 本地 FFmpeg 烧录
 ```
 
-转录、字幕编辑和视频处理在本机执行。选择本地 HY-MT2 / OPUS-MT 时，翻译也在本机执行；使用 AI 翻译、AI 校对或 AI 切片分析时，会把相关字幕文本发送到你配置的服务。视频下载和首次模型下载需要联网。
+转录和烧录在本机执行。在打开项目的 Codex 或 DSH 对话里使用下面的两个 skill，校译无需在工作台另配 API Key。视频下载和首次模型下载需要联网。
+
+## 在 agent 里做字幕
+
+1. 用工作台下载或导入原片，完成 Whisper 转录。从任务详情复制任务目录，或者直接向 agent 提供原片和任务路径。
+2. 对 agent 说「用 `$subtitle-proofread` 校对 `runs/<任务ID>`，回看重叠对白和听不清的位置」。AI 在独立的 `works/<任务ID>/reviewed.json` 保存原文、时间、说话人、字幕位置和疑点。[校对 skill](.agents/skills/subtitle-proofread/SKILL.md)
+3. 接着说「用 `$subtitle-translate` 翻成简体中文，导出双语字幕并烧录」。也可以说「只重译 17:26 那句，其他句子照旧」。agent 在同一份稿上改译文，按需重新导出或烧录。[翻译 skill](.agents/skills/subtitle-translate/SKILL.md)
+
+网页「任务」用来检查原片和 Whisper 粗稿，「成片库」单独列出已交付作品。作品链接 `/?work=<ID>` 可播放整段，也可点台词跳播。粗任务删除后，这个链接、作品字幕、已烧录视频及其投稿回执都保留。两个 skill 位于 `.agents/skills/`。
+
+在仓库根目录运行 `.\.venv\Scripts\python.exe -m moss_transcribe_diarize.app.agent_subtitles deliver runs/<任务ID> --burn`，即可更新成片库中同一份 MP4；省略 `--burn` 时保留作品预览所需的源媒体并显示校订字幕。首次交付选段加 `--clip 起始秒 结束秒`。已有旧版 `runs/<ID>/agent/preview.json` 的作品用同模块的 `migrate runs/<ID>` 迁移，无须重烧。已烧录作品不额外保存大原片；以后还要重新压字幕时，请保留未烧字的原片。
+
+校对时，`hints` 能从既有逐词时间找出分段没覆盖的词，并列出可能的误识别和重叠时段。翻译时，`apply-translations` 按字幕 ID、原文和原译文检查一批改动，只更新命中的中文。两个 skill 中有可直接使用的命令和补丁示例。
+
+已清理粗任务的作品可以继续改译：编辑 `works/<ID>/reviewed.json` 后运行 `agent_subtitles deliver works/<ID> --burn`。若源文件移位，加 `--video 未烧字原片路径`。`works/<ID>/publish.json` 保存这部作品的投稿设置和平台回执，不会因重译或重烧被覆盖。
 
 ---
 
@@ -19,11 +33,10 @@
 | 人声分离 | demucs（htdemucs） | 与 whisper 并行执行；`has_background_audio` 门控（词间隙/语音响度比 > 0.12 才启用人声轨）；whisper 始终吃原始音频 |
 | 说话人分离 | pyannote speaker-diarization-3.1 | auto 模式自由聚类（上限 4 人）+ 时长占比 <10% 杂簇收编；跨说话人段用词级时间戳归属；说话人数量可指定 1-10 |
 | 字幕后处理 | 词级重组 | 从词级时间戳重新断句，逗号软切（优先标点边界，避免在动词/介词/固定短语中间硬切）；合并 ≤4 权重碎段、拆分 >11s 长段；剔除重复幻觉 |
-| 校对原稿 | 两遍架构 | Pass1 滑动窗口提出局部修正；Pass2 全片术语分析；查看建议后应用到源稿 |
-| 翻译 | OpenAI 兼容 API / Ollama / 本地 HY-MT2 / 本地 Opus-MT | 多 profile 随时切换；本地引擎零 token 成本；校对跑在翻译前的源稿上；拆分/合并后自动标记需重译段落 |
-| 校对译文 | LLM 源文-译文对照 | 独立检查任意翻译引擎的译文，标记漏译/错译/术语不一致；支持勾选后一键应用建议 |
+| 校对原稿 | subtitle-proofread | 按时间查看原片、字幕、弹幕或菜单，修正原话、切点和说话人 |
+| 翻译 | subtitle-translate | 结合说话人、上下文与术语翻译，可只修指定 ID 或时刻的译文 |
 | 字幕编辑器 | Web 内置 | 视频预览实时叠加字幕；Ctrl+Enter 光标拆分（词边界对齐）；⇊ 相邻合并；校对 diff 确认弹窗；SRT/ASS 外部编辑自动检测同步 |
-| 烧录/切片 | ffmpeg（`tools/ffmpeg/ffmpeg.exe`） | ASS 字幕整片/片段烧录；音频统一重编码 AAC 192k（避免 Opus 兼容性问题） |
+| 烧录/切片 | ffmpeg（`tools/ffmpeg/ffmpeg.exe`） | 整片使用 H.264 CRF 23，有源视频码率时据此约束峰值。整片 MP4 复制原 AAC 音轨，其他音频转 AAC；切片单独编码 |
 
 ---
 
@@ -62,11 +75,11 @@ uv pip install -e ".[torch-runtime,diarization,bilibili]"
 | `download_qwen3_asr.bat` | qwen3-asr-1.7b | 备选 ASR 后端（质量弱于 whisper，未进生产） |
 
 pyannote 需要 HF Token（gated 模型），或提前本地化到 `models/pyannote-speaker-diarization-local`。
-Demucs 需要额外安装兼容的 demucs 包，并准备 `models/demucs-htdemucs/955717e8.safetensors`；当前 `torch-runtime` 依赖组不包含 demucs，缺少组件时不会启用人声分离。OPUS-MT 需要提前准备 CTranslate2 模型目录和 SentencePiece tokenizer，当前代码不自动下载它。HY-MT2 也需要手动准备 GGUF 和 llama.cpp，见翻译一节。
+Demucs 需要额外安装兼容的 demucs 包，并准备 `models/demucs-htdemucs/955717e8.safetensors`；当前 `torch-runtime` 依赖组不包含 demucs，缺少组件时不会启用人声分离。
 
 ### 分发给别人：推荐的最省事方案
 
-当前最容易可靠交付的是**代码与工具包 + 独立模型包 + 目标电脑首次安装依赖**。项目依赖 Python、CUDA/torch、ffmpeg、llama.cpp 和多个大模型，发布内容需要同时管理这些版本。单个 exe 并不能省掉模型、外部工具和驱动兼容问题。
+当前最容易可靠交付的是**代码与工具包 + 独立模型包 + 目标电脑首次安装依赖**。项目依赖 Python、CUDA/torch、FFmpeg 和本地语音模型，发布内容需要同时管理这些版本。单个 exe 并不能省掉模型、外部工具和驱动兼容问题。
 
 #### 发布目录（当前可用的源码交付方式）
 
@@ -74,13 +87,13 @@ Demucs 需要额外安装兼容的 demucs 包，并准备 `models/demucs-htdemuc
 
 ```text
 DieShang-Workbench/
+├── .agents/skills/                # 随项目分发校对和翻译两个 skill
 ├── moss_transcribe_diarize/
 ├── start.bat
 ├── pyproject.toml / uv.lock
 ├── models/                        # 只放准备离线使用的模型
 ├── tools/ffmpeg/                  # ffmpeg.exe + ffprobe.exe
 ├── tools/yt-dlp/                  # 可选：yt-dlp.exe
-├── tools/llama-server/bin/        # llama-server.exe 及其 DLL
 └── config/
     ├── hotwords.json
     └── protected_terms.json
@@ -99,24 +112,23 @@ uv venv --python 3.12 .venv
 uv pip install -e ".[torch-runtime,diarization,bilibili]"
 ```
 
-再把模型放入 `models/`，把 `tools/llama-server/` 和 `tools/ffmpeg/` 准备好，双击 `start.bat`。这些命令是开发安装入口，**并不保证复现开发机的 CUDA wheel 和全部版本**；正式发布应固定经过验收的依赖及 torch/torchaudio 下载源。也可先验证随包的 `uv.lock`，再使用 `uv sync --locked --extra torch-runtime --extra diarization --extra bilibili`，不能把未验证的锁文件当成当前环境快照。
+再把模型放入 `models/`，准备好 `tools/ffmpeg/`，双击 `start.bat`。这些命令是开发安装入口，**并不保证复现开发机的 CUDA wheel 和全部版本**；正式发布应固定经过验收的依赖及 torch/torchaudio 下载源。也可先验证随包的 `uv.lock`，再使用 `uv sync --locked --extra torch-runtime --extra diarization --extra bilibili`，不能把未验证的锁文件当成当前环境快照。
 
-当前 `start.bat` 使用 NVIDIA CUDA / float16，默认自动检测语言。已知日语素材可明确指定 `--language ja`；CPU 用户应按启动一节手动指定设备。HY 的 llama.cpp 后端独立于 Whisper，`--device cpu` 不会自动把 HY 改成 CPU/Vulkan。
+当前 `start.bat` 使用 NVIDIA CUDA / float16，默认自动检测语言。已知日语素材可明确指定 `--language ja`；CPU 用户应按启动一节手动指定设备。
 
 #### 未来的“解压即用”整合包
 
 如果目标是让非技术用户不用安装 Python，建议另做 **Windows NVIDIA 版文件夹整合包**：携带可重定位的独立 Python runtime、固定依赖和工具，再由专用启动器使用相对路径启动。它需要新的打包/安装脚本，并在没有开发环境的新电脑上验证；当前仓库还没有实现这种发行包。随后可用安装器封装这个目录，而不是一开始把所有内容塞进一个巨大 exe。
 
-建议分开发布程序包、模型包；更新时保留用户的 `config/` 和 `runs/`。同一批模型无需每次重新下载，默认词表只在首次安装时初始化，升级不要覆盖用户修改。
+建议分开发布程序包、模型包；更新时保留用户的 `config/`、`runs/`、`videos/` 和 `works/`。同一批模型无需每次重新下载，默认词表只在首次安装时初始化，升级不要覆盖用户修改。
 
 #### 分发前检查清单
 
 1. 在一台干净的 Windows 电脑上解压测试，不要依赖开发机的 PATH、全局 Python 或缓存模型。
-2. 双击 `start.bat`，确认页面能打开；上传一个短音频，确认转录、导出和翻译都能完成。
+2. 双击 `start.bat`，上传一段短视频并确认转录完成。在 agent 中运行上述两个 skill，检查双语字幕与烧录视频。
 3. 如果要使用说话人分离，确认 `models/pyannote-speaker-diarization-local` 已完整携带，或给用户说明 HF Token 的配置方法。
-4. 如果要使用 HY-MT2，确认 `models/Hy-MT2-1.8B-Q4_K_M.gguf`、`tools/llama-server/bin/llama-server.exe` 和同目录 CUDA DLL 一起携带。
-5. 确认 NVIDIA 驱动分别满足 torch/CTranslate2 与 llama.cpp 的运行库要求。Vulkan 构建仅影响 llama.cpp/HY，不能替代 Whisper/torch 的 CUDA 后端。记录并交付工具/模型许可证，按各自条款确认权重和二进制的再分发方式；项目的 Apache-2.0 不自动覆盖所有依赖。
-6. 把 `config/hotwords.json` 和 `config/protected_terms.json` 作为领域默认词表随包提供；用户之后可在页面修改。两者分别服务 Whisper 转录和翻译。
+4. 确认 NVIDIA 驱动满足 torch/CTranslate2 的运行库要求。记录并交付工具/模型许可证，按各自条款确认权重和二进制的再分发方式；项目的 Apache-2.0 不自动覆盖所有依赖。
+5. 如有领域词表，可随包提供 `config/hotwords.json` 供 Whisper 转录使用，或把 `config/protected_terms.json` 提供给翻译 agent。
 
 当前有部分 ASR 下载脚本，但没有覆盖所有模型的一键安装器。近期推荐先把“首次安装 + 环境检测”脚本做完整，固定一个 Windows NVIDIA 配置进行验收；需要免安装体验时再制作独立 runtime 整合包。
 
@@ -138,7 +150,7 @@ uv pip install -e ".[torch-runtime,diarization,bilibili]"
 .venv\Scripts\mtd-subtitle-web.exe --port 8080    # 自定义端口
 ```
 
-`start.bat` 已自动附加常用参数（本地 `large-v3-turbo`、CUDA + float16、自动检测语言、HF 镜像、检测到本地 OPUS-MT 时启用本地翻译）。它适用于 NVIDIA 配置。手动启动时按需传参，完整列表见 `.venv\Scripts\mtd-subtitle-web.exe --help`，常用参数如下：
+`start.bat` 已自动附加常用参数（本地 `large-v3-turbo`、CUDA + float16、自动检测语言、HF 镜像）。它适用于 NVIDIA 配置。手动启动时按需传参，完整列表见 `.venv\Scripts\mtd-subtitle-web.exe --help`，常用参数如下：
 
 自动检测语言时不要传 `--language`，例如：
 
@@ -147,8 +159,6 @@ uv pip install -e ".[torch-runtime,diarization,bilibili]"
 ```
 
 关闭浏览器标签不会停止后台服务。在启动窗口按 `Ctrl+C` 停止服务，再运行 `start.bat` 即可重启。修改 Python 后端或启动参数后需要重启；仅修改前端文件时刷新页面即可。网页保存词表后会用于后续任务，不需要重启，也不会自动改写已有任务。
-
-> 本地 HY-MT2 不依赖 `--translator-provider`，只要 `tools/llama-server/` 和模型文件就位就会自动出现在翻译弹窗里。
 
 **转录**
 
@@ -187,48 +197,11 @@ uv pip install -e ".[torch-runtime,diarization,bilibili]"
 | `--host` / `--port` | `127.0.0.1` / `7860` | 监听地址与端口 |
 | `--runs-dir` | `runs` | 任务产物根目录 |
 
-**翻译**（`--translator-provider`：`openai` / `ollama` / `opus-mt`，默认 `openai`）：Web 端在首页"AI 服务"面板配置多份 profile 随时切换；CLI 直跑时用 `--translator-base-url` / `--translator-model` / `--translator-api-key` / `--translator-timeout`。本地 OPUS-MT 传 `--translator-provider opus-mt --translator-model <CT2模型目录> --translator-tokenizer-dir <tokenizer目录>`（默认 `models/opus-mt-en-zh`），`--translator-device` / `--translator-compute-type` 默认 `auto`。
-
-Web 端翻译弹窗提供三个引擎，默认选 **本地 HY-MT2**：
-
-| 引擎 | 说明 |
-| --- | --- |
-| 本地 HY-MT2 · 推荐 | 腾讯混元 HY-MT2 1.8B（Q4_K_M），经 llama.cpp 本地推理，支持保护词和短上下文；需要准备运行库与模型。 |
-| 本地 Opus-MT · 极速 | Helsinki-NLP opus-mt-en-zh（CTranslate2）；适合快速初稿，不使用保护词或前后文。 |
-| AI 服务 | 使用当前启用的 profile；质量、上下文上限和费用取决于模型及服务商。 |
+日常校译直接使用上面的 agent 对话。已有自动化仍可通过 `mtd-subtitle --translate-base-url ... --translate-model ...` 显式调用旧翻译接口，使用这条兼容路径时才需要相应的翻译服务。
 
 上传与链接页面的 **Whisper 热词** 共用 `config/hotwords.json`。默认显示已保存词表且不可编辑，点击“修改”后可以添加、删除或清空，点击“保存”生效，也可“取消”。保存后的词表供后续转录使用；多个词用逗号或换行分隔。
 
-翻译弹窗中的 **Protected terms** 使用相同的编辑方式，首次保存时写入 `config/protected_terms.json`，刷新页面后仍保留。HY-MT2 使用官方术语干预提示（例如 `Neuro translates to Neuro`），AI 服务使用“不翻译或改写这些词”的提示。两者均属于模型指令，不能保证每次完全遵循；OPUS-MT 不使用保护词。翻译使用已保存的词表，未保存的编辑不参与翻译。热词和保护词独立维护。
-
-HY-MT2 默认参考前后各 **2 段原文字幕**，只翻译当前段。参考内容合计最多 600 字符，不跨越距当前段超过 12 秒的间隔，也不使用先前生成的译文。出现明显背景复述、提示标签或异常长输出时，该句自动退回无上下文重译；重译仍异常则保留原文。此检测不能保证发现所有语义错误，重要内容仍需校对。
-
-可通过 `--translator-hy-context-window 0` 恢复不带上下文的方式；支持 `0/1/2/3`，数字表示每侧最多参考的字幕段数。此配置需要重启 Web 服务生效。实际比较方法及结果见 `docs/hy-context-evaluation-2026-09-20.md`。
-
-### 翻译请求与上下文
-
-| 项目 | HY-MT2 | AI 服务 |
-| --- | --- | --- |
-| 每个请求 | 当前 1 段原文 + 前后各最多 2 段参考 + 保护词 | 默认约 32 段待翻译字幕 + 前后各 2 段参考 + 保护词 |
-| 调度 | 16 个请求线程，8 个 llama-server 槽位 | 按批依次请求；Ollama 默认缩小到 6 段 |
-| 长句处理 | 保持原字幕边界，单段输出 | 同一说话人的连续未完句可组合理解，仍逐段返回 |
-| 上下文容量 | 当前配置总 16384 tokens，已测构建每槽 2048；单条最大输出 512 tokens | 由服务端决定；程序不会自动用满模型上下文 |
-| 历史记忆 | 不携带之前的译文 | 不携带完整对话历史，主要依靠批次与邻段原文 |
-
-AI 组合单元最多 4 段、260 字符，同一说话人且间隔不超过 1.2 秒；返回格式或数量不符时会拆小重试。HY 的 `batch_size=2048` 指底层 token 计算批量，不是一次发送 2048 段字幕。
-
-本机 482 段素材测试：HY 无上下文约 30～33 秒，前后各 2 段约 44 秒，仅为翻译阶段耗时，不含转录和烧录。模型能容纳的最大上下文不等于本项目实际发送的文本量。保护词和上下文都有局限，仍可能出现误译或参考内容混入。
-
-热词用于 Whisper 主转录及整片识别不足时重试，当前局部缺口补录未传热词。AI 校对不会直接读取这两份词表；应用校对中的术语修正后，正确词会写回热词表，供以后转录使用。
-
-**启用本地 HY-MT2**（两个文件都要就位，缺任一个前端会禁用"开始翻译"并给出提示）：
-
-1. 从 [llama.cpp releases](https://github.com/ggml-org/llama.cpp/releases) 下载 Windows 版并解压到 `tools/llama-server/`，确保 `llama-server.exe` 与 CUDA 运行库（`cudart64_*.dll` / `cublas64_*.dll` / `cublasLt64_*.dll`）在 `tools/llama-server/bin/`。CUDA 运行库在同页的 `cudart-llama-bin-win-cuda-*.zip` 里。GPU 驱动过旧时改用 `llama-*-bin-win-vulkan-x64.zip`（无需额外运行库）。
-2. 把 HY-MT2 的 GGUF 放到 `models/Hy-MT2-1.8B-Q4_K_M.gguf`。
-
-服务**按需启动、启动后保留**：首次点"开始翻译"时自动拉起 `llama-server`（本机曾测冷启动约 1.7 秒），翻译完成后继续运行，直到应用进程正常退出时清理。关闭网页不会停止它。默认端口 `8090`，可用 `--translator-hy-port` 改；当前配置显存约 2.4GB，后续转录时需考虑这部分占用。
-
-相关参数：`--translator-hy-model`（GGUF 路径）、`--translator-hy-server-dir` / `--translator-hy-server-exe`（llama-server 位置，默认自动在 `tools/` 下查找）。
+既有术语可在校译时提供给 agent。Whisper 热词与 `config/protected_terms.json` 中的翻译保护词分别维护。
 
 ### 环境变量
 
@@ -261,17 +234,14 @@ mtd-subtitle --help
 
 1. **建任务**：首页上传本地音视频（多文件自动排队），或贴 URL 由 yt-dlp 下载（进度实时显示）
 2. **等待处理**：转录与 demucs 人声分离并行执行，说话人分离吃人声轨；完成后任务进入待审状态
-3. **校对原稿**：编辑器里手动改，或跑 LLM 两遍校对，查看并应用修正建议
-4. **翻译**（可选）：整片翻译；之后拆分/合并过的段落会标记"需重译"
-5. **校对译文**（可选）：对照源稿检查译文，勾选建议后一键应用
-6. **样式与命名**：设置页调字体/颜色/遮罩，给说话人起名
-7. **产出**：导出 SRT/ASS，整片烧录或选段切片；所有产物在 `runs/<job_id>/`，重启服务不丢
+3. 在编辑器使用校对或翻译入口，将当前任务交给 agent。校对和翻译共用 `works/<ID>/reviewed.json`。
+4. 用 agent 的 `deliver` 命令交付后，从「成片库」查看。网页粗稿编辑器的烧录按钮仍使用编辑器当前的字幕。
 
 ### 首页（上传）
 
 - **文件上传**：本地音视频，多文件排队
 - **URL 任务**：在线视频直链，先下载后转录，进度实时显示
-- **AI 服务**（折叠面板）：配置 LLM API，可存多份（DeepSeek / Ollama / 任意 OpenAI 兼容），"启用"按钮切换当前使用的配置；"测试连通"一键验证
+- **切片 AI 服务**：需要 AI 分析切片时，在此维护模型与 API 配置。
 - **下载 Cookie**：默认 Firefox（Chrome/Edge 的 App-Bound Encryption 导致 yt-dlp 读不到）
 
 ### 关注更新（YouTube / B 站）
@@ -297,11 +267,9 @@ Cookie 失效、平台风控或网络限制仍可能导致 HTTP 412、-352 等�
 - **预览**：视频上方实时叠加字幕，字体/颜色/描边/字号/底边距所见即所得
 - **拆分**：双击文本框进入编辑，光标放到目标位置，`Ctrl+Enter` 在最近词边界拆分（词级时间戳保证音画对齐）
 - **合并**：段尾 ⇊ 按钮合并下一段
-- **校对原稿**：跑 LLM 两遍校对，结果以 diff 弹窗逐条确认后应用
-- **校对译文**：对照源稿与当前译文，建议可勾选后一键应用
-- **翻译**：整片翻译或重译；结构变更（拆分/合并）过的段落会标记"需重译"
+- **校对与翻译**：复制当前任务的 skill 指令，在 Codex 或 DSH 中运行。审校稿支持单句改译和重导出。
 - **切片**：选时间段导出 MP4 片段（含烧录字幕）
-- **烧录**：整片 ASS 烧录，音频重编码 AAC 192k
+- **烧录**：整片 ASS 烧录；MP4 可直接保留源 AAC 音轨
 
 ### 设置（任务详情）
 
@@ -317,8 +285,8 @@ Cookie 失效、平台风控或网络限制仍可能导致 HTTP 412、-352 等�
 | 文件 | 内容 |
 | --- | --- |
 | `hotwords.json` | 全局 Whisper 热词词表（如 Neuro、Vedal 等专名）；上传/链接页维护，应用校对术语后自动沉淀 |
-| `protected_terms.json` | 全局翻译保护词；HY-MT2 使用术语干预，AI 使用提示词，OPUS-MT 不使用 |
-| `llm_profiles.json` | LLM API 配置（名称、Base URL、模型、API Key、是否关思考模式）；首页面板维护，含密钥，不要公开分发 |
+| `protected_terms.json` | 全局翻译保护词，工作台把已保存的词附在复制给 agent 的翻译请求里 |
+| `llm_profiles.json` | 切片 AI 服务与兼容接口的模型配置，含密钥，不要公开分发 |
 
 ## 目录结构与产物
 
@@ -328,14 +296,13 @@ Cookie 失效、平台风控或网络限制仍可能导致 HTTP 412、-352 等�
 │   │   ├── server.py            # FastAPI 路由
 │   │   ├── static/              # 前端三件套 index.html / style.css / app.js
 │   │   ├── jobs.py              # 任务管理器、拆分/合并、字幕文件读写
+│   │   ├── agent_subtitles.py   # 准备 agent 审校稿，导出双语字幕和烧录
 │   │   ├── whisper_runner.py    # 转录（含缺口恢复）
 │   │   ├── downloader.py        # yt-dlp 下载
 │   │   ├── vocal_separator.py   # demucs 人声分离
 │   │   ├── speaker_labeler.py   # pyannote 说话人分离
 │   │   ├── proofreader.py       # LLM 两遍校对
 │   │   ├── text_translator.py   # 翻译（openai/ollama）
-│   │   ├── hy_mt_translator.py  # 本地 HY-MT2（按需拉起 llama-server）
-│   │   ├── local_mt_translator.py # 本地 Opus-MT（CTranslate2）
 │   │   ├── clips.py / ffmpeg.py # 切片与烧录
 │   │   └── llm_profiles.py      # LLM 配置存储
 │   ├── subtitle/                # 数据模型、SRT/ASS/文本导出、后处理
@@ -344,15 +311,18 @@ Cookie 失效、平台风控或网络限制仍可能导致 HTTP 412、-352 等�
 ├── config/                      # 运行时配置（不入库）
 ├── models/                      # 本地模型（不入库）
 ├── tools/                       # ffmpeg / yt-dlp 可执行（不入库）
-└── runs/<job_id>/               # 每个任务的产物（不入库）
+├── works/<job_id>/              # 独立作品：校订稿、字幕、预览及可选烧录视频、封面和投稿回执
+└── runs/<job_id>/               # 粗转录任务，可独立清理
     ├── input.*                  # 原始媒体
     ├── segments.json            # 字幕数据（含词级时间戳、翻译）
     ├── segments.source.json     # 翻译前源稿备份（结构同步，保证重译一致）
     ├── subtitle.srt             # SRT（供参考/外部编辑回同步）
     ├── subtitle.ass             # ASS（烧录用）
     ├── raw_transcript.txt       # 原始转录文本
-    └── output.mp4               # 烧录成品（如有）
+    └── output.mp4               # 如曾单独从粗稿编辑器烧录
 ```
+
+上传和下载的视频保存在各自的任务目录。删除粗任务会删除其中的输入和工作文件，不会删除 `works/` 中的已交付作品；删除前应先迁移旧交付物。只存在粗任务中的未烧字原片也会随之删除。旧任务仍可读取 `videos/` 中的原片。
 
 > 外部编辑提示：直接改 `runs/<job>/subtitle.srt` 会被网页检测到并同步回 `segments.json`（应用自己写出的文件不会误触发）。
 
@@ -363,8 +333,8 @@ Cookie 失效、平台风控或网络限制仍可能导致 HTTP 412、-352 等�
 1. **转录**：whisper 输出词级时间戳；长音频缺口自动恢复（时间偏移修正）
 2. **重组**：`regroup_sentences_from_words` 按词级时间戳重建句子——标点软切、碎段合并、长段拆分，避免"半句话"断轴
 3. **说话人归属**：pyannote 吃 demucs 人声轨产出说话人轮次，跨轮次段落按词级时间戳逐词归属
-4. **校对**（翻译前）：Pass1 滑窗局部修正建议；Pass2 全片术语分析；查看后应用，费用由模型和文本量决定
-5. **翻译**：结构变更的段落自动标记重译；源稿备份保证重译后结构一致
+4. agent 按原片时间校对并保留分段来源；重叠的前景对白和背景提示可分别放在下方和上方。
+5. agent 按稳定 ID 修改译文；本地导出从同一份稿生成双语字幕，局部重译可直接沿用已校定的时间。
 
 ## 开发
 

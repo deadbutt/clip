@@ -41,15 +41,6 @@ def worker(stage: str, source: Path, workers: int = 1) -> dict:
             if not info.applied:
                 raise RuntimeError(info.reason)
             return info.to_dict()
-        if stage == "translation":
-            from moss_transcribe_diarize.app.local_mt_translator import LocalMtTranslator
-            from moss_transcribe_diarize.subtitle import SubtitleSegment
-
-            items = json.loads(source.read_text(encoding="utf-8"))
-            segments = [SubtitleSegment.from_dict(item) for item in items]
-            translator = LocalMtTranslator(device="cuda", compute_type="float16")
-            result = translator.translate_segments(segments)
-            return {"segments": len(result), "runtime": translator.runtime_info()}
         if stage == "render":
             from moss_transcribe_diarize.app.ffmpeg import burn_ass_subtitles, probe_media_duration
             from moss_transcribe_diarize.subtitle import SubtitleSegment, export_ass
@@ -82,7 +73,7 @@ def worker(stage: str, source: Path, workers: int = 1) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=["whisper", "demucs", "pyannote", "translation", "render", "clips"])
+    parser.add_argument("stage", choices=["whisper", "demucs", "pyannote", "render", "clips"])
     parser.add_argument("source", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--worker", action="store_true")

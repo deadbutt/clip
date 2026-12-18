@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import json
+import subprocess
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
 
+from moss_transcribe_diarize.app.ffmpeg import detect_ffmpeg
 from moss_transcribe_diarize.app.live_resolver import LiveResolver
 from moss_transcribe_diarize.app.live_streams import SUPPORTED_PLATFORM_HOSTS, LiveStreamManager
 from moss_transcribe_diarize.app.server import create_app
@@ -79,3 +82,28 @@ def test_live_api_isolated_state_and_invalid_requests(tmp_path):
         assert client.delete(f"/api/live/sessions/{session_id}").status_code == 200
         assert client.get("/api/live/sessions").json()["sessions"] == []
     assert json.loads(manager.state_path.read_text()) == []
+
+
+def test_finished_recording_can_be_submitted_to_whisper(tmp_path):
+    ffmpeg = detect_ffmpeg().ffmpeg
+    if not ffmpeg:
+        pytest.skip("FFmpeg not installed")
+    source = tmp_path / "stream.wav"
+    subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "sine=duration=1", str(source)],
+                   check=True, timeout=15)
+    app = create_app(model_path="fake-model", runs_dir=tmp_path / "runs")
+    streams = app.state.live_streams
+    streams.resolver.resolve = Mock(return_value={"online": True, "stream_url": str(source)})
+    with TestClient(app) as client:
+        app.state.manager.pause_queue()
+        added = client.post("/api/live/sessions", json={"url": "https://live.bilibili.com/1"})
+        session_id = added.json()["id"]
+        assert client.post(f"/api/live/sessions/{session_id}/record").status_code == 200
+        session = streams.get(session_id)
+        session.worker.join(timeout=15)
+        assert session.status == "completed", session.error
+        recording = Path(session.recording_path)
+        job = client.post(f"/api/live/recordings/{session_id}/transcribe")
+        assert job.status_code == 200
+        assert Path(job.json()["input_path"]).read_bytes() == recording.read_bytes()
+        assert job.json()["backend"] == "whisper"
